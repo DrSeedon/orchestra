@@ -1614,11 +1614,7 @@ function initChatPositionMemory() {
     // изменениях никто не прижимал низ — замер на живом потоке: 44 строки, высота
     // 13583 → 14691, а вид уехал на 716 px от низа (то же самое и в main, это не
     // регрессия #59, а вторая половина той же задачи).
-    const mutation = new MutationObserver(records => {
-        if (typeof _trackChatNodeBudget === 'function') _trackChatNodeBudget(chat, records);
-        _keepPinnedIfFollowing();
-    });
-    chat._chatMutation = mutation;
+    const mutation = new MutationObserver(() => _keepPinnedIfFollowing());
     mutation.observe(chat, {childList: true, subtree: true, characterData: true});
     signal.addEventListener('abort', () => mutation.disconnect(), {once: true});
     if (typeof ResizeObserver === 'function') {
@@ -2083,7 +2079,7 @@ function _pollWakeAll() {
         if ((!_chatSnapshotReady || showingOffline) && !_chatLoading) {
             void _showChatFor(selectedAgent, currentScope, {preserveExisting: true});
         } else if (!eventSource) {
-            connectSSE();
+            connectSSE();  // the tab or network came back: skip the remaining delay
         }
     }
 }
@@ -2125,6 +2121,8 @@ function scheduleRefresh() {
     _pollRegister('sessions', refreshSessions, 3000);
     // Refresh the full tab list to discover orchestrators added or removed elsewhere.
     _pollRegister('orchestrators', loadOrchestrators, 60000, false);
+    _pollRegister('stream-freshness', _checkStreamFreshness, 5000, false);
+    _pollRegister('chat-snapshots', _flushChatOfflineSnapshots, _CHAT_OFFLINE_FLUSH_MS, false);
 }
 
 // Чей журнал сейчас в #chat. Сверяется с тем, что называет поток: сервер разрешает
@@ -2153,13 +2151,21 @@ function _onForeignSession(agent, realId) {
 // Ловилось не всегда: зависит от того, попал ли трёхсекундный опрос в эту паузу.
 let _chatLoading = false;
 
-// SSE reconnects on error — server may restart mid-session, don't lose the log stream
+// SSE reconnects on error — server may restart mid-session, don't lose the log stream.
+// _scheduleChatReconnect is the only delayed reconnect. The count drops only after the
+// stream itself delivers something beyond the handshake: an opened socket or a healthy
+// REST endpoint proves nothing about this stream.
 let _sseErrorCount = 0;
+// The server sends a frame at least every 15 s, or a __heartbeat when idle. Two missed
+// intervals mean the socket is dead even if the browser still reports it as open.
+const _SSE_STALE_MS = 30000;
+let _sseHeartbeats = false;  // older servers stay silent when idle, so arm only after one
 
 function _closeEventSource({reconnect = false} = {}) {
     clearTimeout(_notifyArmTimer);
     _notifyLiveArmed = false;
     clearTimeout(_chatReconnectTimer);
+    _chatReconnectTimer = null;
     if (eventSource) {
         eventSource._intentionalClose = true;
         eventSource.close();
@@ -2169,10 +2175,43 @@ function _closeEventSource({reconnect = false} = {}) {
     return _sseErrorCount;
 }
 
+function _scheduleChatReconnect() {
+    clearTimeout(_chatReconnectTimer);
+    // A hidden or offline tab retries at the slowest pace. Returning to it reconnects at once.
+    const attempt = _pollCanRun() ? _sseErrorCount : Infinity;
+    _chatReconnectTimer = setTimeout(() => {
+        _chatReconnectTimer = null;
+        connectSSE();
+    }, Connection.retryDelay(attempt));
+}
+
+function _dropChatStream(source) {
+    source._intentionalClose = true;
+    source.close();
+    eventSource = null;
+    // Одиночный обрыв потока (сон вкладки, прокси) — тихий переподключ; баннер только после серии.
+    _sseErrorCount += 1;
+    // A stream that opened and then closed still slows the retries, but it is not an outage.
+    if (_sseErrorCount >= 3 && !source._opened && !document.hidden) {
+        Connection.failPoll(source._path, new TypeError('SSE disconnected'));
+    }
+    _scheduleChatReconnect();
+}
+
+function _checkStreamFreshness() {
+    const source = eventSource;
+    if (!source || !(Date.now() - source._frameAt > _SSE_STALE_MS)) return;
+    // Without heartbeats only a stream that never answered is suspect.
+    if (source._answered && !_sseHeartbeats) return;
+    _sseHeartbeats = false;  // re-armed by the next one, in case the server was rolled back
+    console.warn('[chat] stream went silent, reconnecting');
+    _dropChatStream(source);
+}
+
 function connectSSE(fromHistoryLoad) {
     if (_chatLoading && !fromHistoryLoad) return;
     const ready = selectedAgent && currentScope && _chatSnapshotReady;
-    const reconnectErrors = _closeEventSource({reconnect: ready && !fromHistoryLoad});
+    const reconnectErrors = _closeEventSource({reconnect: true});
     if (!ready) return;
     const targetAgent = selectedAgent;
     const targetScope = currentScope;
@@ -2182,8 +2221,11 @@ function connectSSE(fromHistoryLoad) {
     // сообщения, вставленного между SELECT snapshot и подключением потока.
     const limitParam = lastId === 0 ? `&limit=${_CHAT_PAGE}` : '';
     _armCallNotifications(lastId);
-    const url = `/api/sessions/${selectedAgent}/stream?scope=${encodeURIComponent(currentScope)}&after_id=${lastId}${limitParam}`;
+    const path = `/api/sessions/${encodeURIComponent(selectedAgent)}/stream`;
+    const url = `${path}?scope=${encodeURIComponent(currentScope)}&after_id=${lastId}${limitParam}`;
     const source = new EventSource(url);
+    source._path = path;
+    source._frameAt = Date.now();
     eventSource = source;
     source.onmessage = (event) => {
         if (eventSource !== source
@@ -2191,7 +2233,12 @@ function connectSSE(fromHistoryLoad) {
             || currentScope !== targetScope
             || targetGeneration !== _chatLoadGeneration) return;
         try {
+            source._frameAt = Date.now();
+            source._answered = true;
             const l = JSON.parse(event.data);
+            // The handshake precedes any proof that the stream can deliver.
+            if (l.type !== '__session') _sseErrorCount = 0;
+            if (l.type === '__heartbeat') _sseHeartbeats = true;
             // Живые куски стрима идут без session_id — их пропускаем, их финал придёт
             // строкой журнала, и вот она уже будет подписана.
             if (l.session_id) {
@@ -2206,14 +2253,26 @@ function connectSSE(fromHistoryLoad) {
             }
             else if (Number.isFinite(l.id)) _wakeStatusRefreshFromStream();
             _refreshContextAfterCompact(targetAgent, l);
-            if (l.type === '__session') return;  // рукопожатие: сессию уже сверили выше
-            if (l.type !== 'user_message' || !_reconcileLocalMessage(l)) {
-                if (l.type === 'user_message') _reconcilePendingSendOnEcho(targetScope, targetAgent, l);
-                addChatEntry(l.type, l.content, l.ts, null, l);
+            if (l.type === '__session') {  // рукопожатие: сессию уже сверили выше
+                source._sessionReceived = true;
+                if (typeof applyPendingToolWait === 'function') applyPendingToolWait(targetAgent, l.pending_tool_wait, l.server_time);
+                return;
             }
+            if (l.type === '__heartbeat') return;
+            // Keep the row before the replay cursor passes it. If rendering fails, the
+            // next opening of this chat still has it.
             if (Number.isFinite(l.id)) {
                 _cacheChatLiveRow(l);
                 _appendChatOfflineSnapshot(targetScope, targetAgent, l);
+            }
+            try {
+                if (l.type !== 'user_message' || !_reconcileLocalMessage(l)) {
+                    if (l.type === 'user_message') _reconcilePendingSendOnEcho(targetScope, targetAgent, l);
+                    addChatEntry(l.type, l.content, l.ts, null, l);
+                }
+            } catch (e) {
+                $('#chat')._trimmed = true;  // an incomplete frame is rebuilt, never reused
+                console.warn(`SSE render ${l.type} ${l.id ?? ''}:`, e);
             }
             if (!chatLogs[selectedAgent]) chatLogs[selectedAgent] = _newChatLogState();
             // Live stream partials carry no id — skip id bookkeeping for them
@@ -2254,17 +2313,16 @@ function connectSSE(fromHistoryLoad) {
     };
     source.onopen = () => {
         if (eventSource !== source) return;
-        _sseErrorCount = 0;
+        source._frameAt = Date.now();
+        source._opened = true;
         if (typeof Connection?.ok === 'function') Connection.ok(url);
         // Healthy streams can reconnect frequently behind a proxy. Only
         // supersede the normal poll schedule if session data actually stalled.
         if (reconnectErrors && _pollCanRun() && Connection.state?.phase !== 'recovering'
             && (_pollFailures.has('sessions') || Connection.state?.stale?.has('sessions')
                 || Connection.state?.failures?.has('/api/sessions') || Connection.state?.failures?.has('/api/stats'))) {
-            _pollNoteSuccess('sessions');
             void refreshSessions({force: true});
         }
-        try { window._retryOfflineQueues?.(); } catch {}
         if (window._hasActiveRestartPendingBanner?.()) void checkPendingRestart();
     };
     source.onerror = () => {
@@ -2272,17 +2330,7 @@ function connectSSE(fromHistoryLoad) {
         // Закрытый старый EventSource иногда успевает прислать onerror уже после A→B.
         // Он не имеет права закрыть новый поток через глобальную переменную.
         if (source._intentionalClose || eventSource !== source) return;
-        eventSource = null;
-        // Одиночный обрыв потока (сон вкладки, прокси) — тихий переподключ; баннер только после серии.
-        _sseErrorCount += 1;
-        if (_sseErrorCount >= 3 && !document.hidden) {
-            Connection.fail(`/api/sessions/${encodeURIComponent(targetAgent)}/stream`, new TypeError('SSE disconnected'), 1);
-        }
-        _chatReconnectTimer = setTimeout(() => {
-            if (selectedAgent === targetAgent
-                && currentScope === targetScope
-                && targetGeneration === _chatLoadGeneration) connectSSE();
-        }, 2000);
+        _dropChatStream(source);
     };
 }
 
@@ -2338,6 +2386,7 @@ async function _loadOlderChatPage() {
             {
                 signal: _chatLoadController?.signal,
                 priority: 'critical',
+                optional: true,
                 cache: 'no-store',
             },
         );
@@ -5239,8 +5288,7 @@ function _renderOrchestrators(allOrchs, fromNetwork = false) {
     // Sub-orchestrators (have parent) get TG topics but don't show in top tab bar
     const fresh = allOrchs.filter(o => !o.parent_name);
     // The 60 s poll replaces orchData wholesale; compare first, or the transition is lost.
-    const previous = orchData;
-    _markUnreadTurns(previous, fresh);
+    _markUnreadTurns(orchData, fresh);
     orchData = fresh;
     const picker = $('#orch-picker');
     picker.innerHTML = '';
@@ -5272,10 +5320,7 @@ function _renderOrchestrators(allOrchs, fromNetwork = false) {
             || orchData[0];
         if (!window.OrchestraLogLocate?.initial?.(match)) selectOrchestrator(match.name, match.scope);
     }
-    if (fromNetwork) {
-        _prefetchUpdatedChats(previous, fresh);
-        void refreshPulse(currentScope);
-    }
+    if (fromNetwork) void refreshPulse(currentScope);
 }
 
 async function _loadOrchestratorsNow() {
@@ -5431,18 +5476,6 @@ function renderOrchTabs(sorted) {
         tab.title = o.scope;
         _syncUnreadDot(tab, o.scope, o);
         tab.addEventListener('click', () => selectOrchestrator(o.name, o.scope));
-        let intentTimer;
-        const cancelIntent = () => clearTimeout(intentTimer);
-        const prefetchOnIntent = () => {
-            cancelIntent();
-            intentTimer = setTimeout(() => {
-                if (tab.isConnected) _queueChatPrefetch(o, true);
-            }, 150);
-        };
-        tab.addEventListener('pointerenter', prefetchOnIntent);
-        tab.addEventListener('focus', prefetchOnIntent);
-        tab.addEventListener('pointerleave', cancelIntent);
-        tab.addEventListener('blur', cancelIntent);
         tab.addEventListener('dragstart', (e) => {
             dragTab = tab;
             tab.style.opacity = '0.4';
@@ -5849,10 +5882,12 @@ function selectOrchestrator(name, scope, agent = null) {
 
     // Последние 10 открытых: нужны, только чтобы выбрать, кого открыть при следующем
     // запуске без сохранённого выбора. Порядок вкладок отсюда НЕ берётся.
-    const recent = JSON.parse(localStorage.getItem('recentOrchs') || '[]');
-    const filtered = recent.filter(n => n !== name);
-    filtered.unshift(name);
-    localStorage.setItem('recentOrchs', JSON.stringify(filtered.slice(0, 10)));
+    try {
+        const recent = JSON.parse(localStorage.getItem('recentOrchs') || '[]');
+        const filtered = recent.filter(n => n !== name);
+        filtered.unshift(name);
+        localStorage.setItem('recentOrchs', JSON.stringify(filtered.slice(0, 10)));
+    } catch {}  // a full or blocked storage must not stop navigation
 
     onOrchestratorChange(null, agent);
     if (!_syncActiveOrchTab(name, scope)) renderOrchTabs(orchData);
@@ -5993,7 +6028,7 @@ async function _expandChatUnreadHistory(name, scope, rows, hasMore, afterId, sig
         let older;
         try {
             older = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
-                signal, priority: 'critical', cache: 'no-store', timeoutMs: remainingMs,
+                signal, priority: 'critical', cache: 'no-store', timeoutMs: remainingMs, optional: true,
             });
             signal?.throwIfAborted();
             if (!_isChatHistoryPage(older, sessionId, firstId) || older.length > limit) {
@@ -6093,6 +6128,7 @@ async function _backfillEmptyHistory(name, scope, initialRows, signal) {
             older = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
                 signal,
                 priority: 'critical',
+                optional: true,
                 cache: 'no-store',
                 timeoutMs: Math.max(150, Math.ceil(remainingMs)),
             });
@@ -6175,7 +6211,6 @@ function _dropChatSnapshot(entry) {
 }
 
 function _forgetChatSession(scope, agent) {
-    _cancelChatPrefetch(scope, agent);
     for (const entry of _chatHistorySnapshots.values()) {
         if (entry.scope === scope && entry.agent === agent) _dropChatSnapshot(entry);
     }
@@ -6326,11 +6361,10 @@ function _commitChatSnapshot(scope, agent, rows, meta) {
     }
     const key = _chatCacheKey(scope, agent, sessionId);
     const reuse = meta.reuse && previous?.key === key;
-    if (!reuse && !meta.prefetch) _forgetChatSession(scope, agent);
+    if (!reuse) _forgetChatSession(scope, agent);
     _sessionIds[_chatPositionKey(scope, agent)] = sessionId;
     const entry = reuse ? previous : {key, scope, agent, sessionId, bytes: 0, bodyBytes: 0, fullById: new Map()};
-    entry.inactiveAt = meta.prefetch ? (entry.inactiveAt || Date.now()) : 0;
-    if (!meta.prefetch) entry.visited = true;
+    entry.inactiveAt = 0;
     if (meta.unchanged) return reuse && _sizeChatSnapshot(entry, entry.bytes) ? entry : null;
     const bytes = _chatPayloadBytes(rows) + _chatPayloadBytes([key, meta.etag]) + entry.bodyBytes;
     if (!_sizeChatSnapshot(entry, bytes)) return null;
@@ -6415,175 +6449,6 @@ function _chatTailUrl(name, scope) {
         cap: String(_CHAT_ROW_CAP),
     });
     return `/api/sessions/${encodeURIComponent(name)}/logs?${q}`;
-}
-
-const _CHAT_PREFETCH_BYTES = 256 * 1024;
-const _CHAT_PREFETCH_LIMIT = 33; // one overlapping row and up to 32 following rows
-const _CHAT_PREFETCH_INTERVAL_MS = 1500;
-const _chatPrefetchQueue = new Map();
-const _chatPrefetchAttempts = new Map();
-let _chatPrefetchFlight = null;
-let _chatPrefetchTimer = null;
-let _chatPrefetchNextAt = 0;
-
-function _chatPrefetchTarget({scope, name, id}) {
-    if (navigator.onLine === false || document.visibilityState === 'hidden'
-        || (scope === currentScope && name === selectedAgent)) return null;
-    return orchData.find(row => row.scope === scope && row.name === name && row.id === id && !row.parent_name);
-}
-
-function _prefetchUpdatedChats(previous, fresh) {
-    const heads = new Map(previous.map(row => [_chatPositionKey(row.scope, row.name), row]));
-    for (const orch of fresh) {
-        const old = heads.get(_chatPositionKey(orch.scope, orch.name));
-        if (!Number.isSafeInteger(orch.last_log_id) || orch.last_log_id <= 0
-            || (old?.id === orch.id && !(orch.last_log_id > (old.last_log_id || 0)))) continue;
-        if (_unreadTabs.has(orch.scope) || _lookupChatSnapshot(orch.scope, orch.name)?.visited) {
-            _queueChatPrefetch(orch);
-        }
-    }
-}
-
-function _queueChatPrefetch(orch, intent = false) {
-    const {scope, name, id} = orch;
-    const target = id && _chatPrefetchTarget(orch);
-    if (!target) return;
-    const entry = _lookupChatSnapshot(scope, name);
-    const head = Math.max(orch.last_log_id || 0, target.last_log_id || 0);
-    if (!intent && entry?.sessionId === id && entry.rows.at(-1)?.id >= head) return;
-    const key = _chatCacheKey(scope, name, id);
-    const attempt = _chatPrefetchAttempts.get(key);
-    if (attempt && head <= attempt.head && (!intent || Date.now() - attempt.at < 15000)) return;
-    if (intent) _chatPrefetchQueue.delete(key);
-    _chatPrefetchQueue.set(key, {key, scope, name, id, head, intent});
-    if (_chatPrefetchQueue.size > 3) _chatPrefetchQueue.delete(_chatPrefetchQueue.keys().next().value);
-    _scheduleChatPrefetch();
-}
-
-function _cancelChatPrefetch(scope, name) {
-    for (const [key, job] of _chatPrefetchQueue) {
-        if (job.scope === scope && job.name === name) _chatPrefetchQueue.delete(key);
-    }
-    const flight = _chatPrefetchFlight;
-    if (flight?.scope === scope && flight.name === name) flight.controller.abort();
-}
-
-function _scheduleChatPrefetch() {
-    if (_chatPrefetchFlight || _chatPrefetchTimer !== null || !_chatPrefetchQueue.size) return;
-    _chatPrefetchTimer = setTimeout(() => {
-        _chatPrefetchTimer = null;
-        const job = [..._chatPrefetchQueue.values()].find(item => item.intent) || _chatPrefetchQueue.values().next().value;
-        if (!job) return;
-        _chatPrefetchQueue.delete(job.key);
-        if (_chatPrefetchTarget(job) && job.key === _chatCacheKey(job.scope, job.name, job.id)) {
-            const controller = new AbortController();
-            const flight = _chatPrefetchFlight = {...job, controller};
-            void _prefetchChat(flight).finally(() => {
-                if (_chatPrefetchFlight === flight) _chatPrefetchFlight = null;
-                _scheduleChatPrefetch();
-            });
-        } else _scheduleChatPrefetch();
-    }, Math.max(0, _chatPrefetchNextAt - Date.now()));
-}
-
-async function _readChatPrefetch(response) {
-    const reader = response.body?.getReader();
-    if (!reader) return null;
-    const decoder = new TextDecoder();
-    let bytes = 0;
-    let text = '';
-    while (true) {
-        const {done, value} = await reader.read();
-        if (done) return JSON.parse(text + decoder.decode());
-        bytes += value.byteLength;
-        if (bytes > _CHAT_PREFETCH_BYTES) {
-            await reader.cancel();
-            return null;
-        }
-        text += decoder.decode(value, {stream: true});
-    }
-}
-
-async function _prefetchChat(job) {
-    const {scope, name, id, head, key, controller} = job;
-    const entry = _lookupChatSnapshot(scope, name);
-    if (entry && entry.sessionId !== id) return;
-    const anchor = entry?.rows.at(-1);
-    if (!job.intent && anchor?.id >= head) return;
-    const delta = anchor?.id > 1;
-    const url = delta
-        ? `/api/sessions/${encodeURIComponent(name)}/logs?${new URLSearchParams({
-            scope, after_id: String(anchor.id - 1), limit: String(_CHAT_PREFETCH_LIMIT),
-        })}`
-        : _chatTailUrl(name, scope);
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
-    const current = () => {
-        const sessionId = _sessionIds[_chatPositionKey(scope, name)];
-        return !signal.aborted && (!sessionId || sessionId === id) && _chatPrefetchTarget(job)
-            && key === _chatCacheKey(scope, name, id) && _lookupChatSnapshot(scope, name) === entry;
-    };
-    let releasePermit;
-    let response;
-    try {
-        releasePermit = await _apiAcquireGetPermit(signal, 'normal');
-        if (!current()) return;
-        _chatPrefetchNextAt = Date.now() + _CHAT_PREFETCH_INTERVAL_MS;
-        _chatPrefetchAttempts.delete(key);
-        _chatPrefetchAttempts.set(key, {at: Date.now(), head});
-        if (_chatPrefetchAttempts.size > 12) _chatPrefetchAttempts.delete(_chatPrefetchAttempts.keys().next().value);
-        const headers = {'X-Orchestra-Chat-Prefetch': '1'};
-        if (!delta && entry?.etag) headers['If-None-Match'] = entry.etag;
-        response = await fetch(url, {signal, headers, cache: 'no-store', priority: 'low'});
-        if (!current()) return;
-        if (response.status === 401 || (response.redirected && new URL(response.url).pathname.endsWith('/login'))) {
-            _resetChatAuth();
-            return;
-        }
-        if (_chatAccessDenied(response)) {
-            _forgetChatSession(scope, name);
-            _saveChatOfflineSnapshot(scope, name, []);
-            return;
-        }
-        if (!response.ok || response.status === 204) return;
-        const rows = await _readChatPrefetch(response);
-        if (!current() || !_isChatHistoryPage(rows, rows?.at?.(-1)?.session_id, Infinity)) return;
-        if (rows.length && rows.at(-1).session_id !== id) {
-            _forgetChatSession(scope, name);
-            _saveChatOfflineSnapshot(scope, name, []);
-            return;
-        }
-        const lastId = rows.at(-1)?.id || 0;
-        if (delta) {
-            // The forward endpoint returns raw rows. Require the exact cursor row
-            // before joining, and discard saturated pages instead of skipping ahead.
-            if (!rows.length || rows[0].id !== anchor.id) {
-                _dropChatSnapshot(entry);
-                _saveChatOfflineSnapshot(scope, name, []);
-                return;
-            }
-            if (rows.length >= _CHAT_PREFETCH_LIMIT || lastId < head || rows.length === 1
-                || !(_chatSameRow(anchor, rows[0]) || _chatSameRow(rows[0], anchor))) return;
-            const append = rows.slice(1);
-            if (entry.bytes + 2 * _chatPayloadBytes(append) > _chatEntryBudget) return;
-            _commitChatSnapshot(scope, name, entry.rows.concat(append), {
-                prefetch: true, reuse: true, etag: '', wireTail: [], hasMore: entry.hasMore,
-                unreadExpanded: entry.unreadExpanded,
-            });
-        } else if (lastId && lastId >= head && (!entry || _chatOverlap(entry, rows) >= 0)) {
-            const hasMore = rows.length >= _CHAT_PAGE && rows[0].id > 1;
-            if (!_chatCoverage(rows, hasMore)) return;
-            _commitChatSnapshot(scope, name, rows, {
-                prefetch: true, reuse: Boolean(entry), etag: response.headers.get('ETag') || '',
-                wireTail: rows, hasMore,
-            });
-        }
-        _expireChatSnapshots();
-    } catch {
-        // A failed speculative read must not change foreground connection state.
-    } finally {
-        if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {});
-        releasePermit?.();
-    }
 }
 
 let _chatLoadController = null;
@@ -6691,7 +6556,13 @@ function _compactOfflineSnapshotRow(row) {
     return compact;
 }
 
-function _readChatOfflineSnapshots() {
+// Live rows collect here and reach localStorage in one write: parsing and serializing
+// the whole store per row blocks the main thread. A poller flushes them, as do hiding
+// or leaving the page and switching projects.
+const _CHAT_OFFLINE_FLUSH_MS = 2000;
+const _chatOfflineDirty = new Map();
+
+function _readStoredChatOfflineSnapshots() {
     try {
         if (typeof localStorage === 'undefined') return {};
         const raw = localStorage.getItem(_CHAT_OFFLINE_SNAPSHOTS_KEY);
@@ -6701,6 +6572,22 @@ function _readChatOfflineSnapshots() {
         return parsed;
     } catch {
         return {};
+    }
+}
+
+function _readChatOfflineSnapshots() {
+    return {..._readStoredChatOfflineSnapshots(), ...Object.fromEntries(_chatOfflineDirty)};
+}
+
+function _flushChatOfflineSnapshots() {
+    if (!_chatOfflineDirty.size) return;
+    try {
+        const latest = [..._chatOfflineDirty.keys()].at(-1);
+        const store = _readChatOfflineSnapshots();
+        _chatOfflineDirty.clear();
+        _writeChatOfflineSnapshots(store, latest);
+    } catch (e) {
+        console.warn('chat snapshot flush:', e);
     }
 }
 
@@ -6767,6 +6654,7 @@ function _saveChatOfflineSnapshot(scope, agent, rows, sessionId = null) {
     if (!tail.length) {
         if (rows.length === 0 && Object.prototype.hasOwnProperty.call(store, key)) {
             delete store[key];
+            _chatOfflineDirty.clear();
             _writeChatOfflineSnapshots(store);
         }
         return;
@@ -6779,6 +6667,7 @@ function _saveChatOfflineSnapshot(scope, agent, rows, sessionId = null) {
         updatedAt: Date.now(),
         rows: tail,
     };
+    _chatOfflineDirty.clear();
     _writeChatOfflineSnapshots(store, key);
 }
 
@@ -6787,8 +6676,7 @@ function _appendChatOfflineSnapshot(scope, agent, row) {
     if (!key) return;
     const item = _compactOfflineSnapshotRow(row);
     if (!item) return;
-    const store = _readChatOfflineSnapshots();
-    const existing = store[key];
+    const existing = _chatOfflineDirty.get(key) || _readStoredChatOfflineSnapshots()[key];
     const rows = Array.isArray(existing?.rows) ? [...existing.rows] : [];
     if (item.id != null) {
         const idx = rows.findIndex(r => r && r.id === item.id);
@@ -6797,16 +6685,20 @@ function _appendChatOfflineSnapshot(scope, agent, row) {
     } else {
         rows.push(item);
     }
-    delete store[key];
-    store[key] = {
+    _chatOfflineDirty.delete(key);
+    _chatOfflineDirty.set(key, {
         scope,
         agent,
         sessionId: row.session_id || existing?.sessionId || null,
         updatedAt: Date.now(),
         rows: rows.slice(-_CHAT_OFFLINE_MAX_MESSAGES),
-    };
-    _writeChatOfflineSnapshots(store, key);
+    });
 }
+
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) _flushChatOfflineSnapshots();
+});
+window.addEventListener?.('pagehide', _flushChatOfflineSnapshots);
 
 function _loadChatOfflineSnapshot(scope, agent) {
     const key = _chatPositionKey(scope, agent);
@@ -6827,7 +6719,9 @@ window.ChatOfflineSnapshot = {
     append: _appendChatOfflineSnapshot,
     load: _loadChatOfflineSnapshot,
     readStore: _readChatOfflineSnapshots,
+    flush: _flushChatOfflineSnapshots,
     clear() {
+        _chatOfflineDirty.clear();
         try { localStorage.removeItem(_CHAT_OFFLINE_SNAPSHOTS_KEY); } catch {}
     },
 };
@@ -6848,7 +6742,9 @@ function _ensureChatOfflineBanner() {
     return banner;
 }
 
-function _showChatOfflineBanner(visible) {
+// stale: the history request is still within its retry budget, or the server answered
+// with an error. Only a lost connection is presented as offline.
+function _showChatOfflineBanner(visible, stale = false) {
     const banner = visible ? _ensureChatOfflineBanner() : document.getElementById('chat-offline-banner');
     if (!banner) return;
     if (!visible) {
@@ -6861,15 +6757,19 @@ function _showChatOfflineBanner(visible) {
     pill.className = 'chat-offline-banner-pill';
     const dot = document.createElement('span');
     dot.className = 'chat-offline-banner-dot';
+    if (stale) dot.style.background = 'var(--ink-dim)';
     dot.setAttribute('aria-hidden', 'true');
     const text = document.createElement('span');
-    text.textContent = T('Offline snapshot · will refresh when connected');
+    banner.dataset.state = stale ? 'stale' : 'offline';
+    text.textContent = stale
+        ? T('Saved copy · updates when the server replies')
+        : T('Offline snapshot · will refresh when connected');
     pill.append(dot, text);
     banner.appendChild(pill);
     banner.classList.remove('hidden');
 }
 
-function _renderChatOfflineSnapshot(name, scope, snapshot) {
+function _renderChatOfflineSnapshot(name, scope, snapshot, stale = false) {
     const chat = $('#chat');
     if (!chat || !snapshot || !Array.isArray(snapshot.rows) || !snapshot.rows.length) return false;
     _resetChatFrameState();
@@ -6898,7 +6798,7 @@ function _renderChatOfflineSnapshot(name, scope, snapshot) {
     }
     chat.scrollTop = chat.scrollHeight;
     _atBottomCache = null;
-    _showChatOfflineBanner(true);
+    _showChatOfflineBanner(true, stale);
     return true;
 }
 
@@ -6912,12 +6812,6 @@ function _disposeParkedChat() {
 
 function _resetChatAuth(error = null) {
     ++_chatAuthEpoch;
-    clearTimeout(_chatPrefetchTimer);
-    _chatPrefetchTimer = null;
-    _chatPrefetchQueue.clear();
-    _chatPrefetchAttempts.clear();
-    _chatPrefetchFlight?.controller.abort();
-    _chatPrefetchNextAt = 0;
     _resetViewerImageCache();
     _chatLoadController?.abort();
     ++_chatLoadGeneration;
@@ -6963,22 +6857,19 @@ function _denyChatHistory(scope, agent, error) {
     initChatTimeline();
 }
 
+// Element budgets for keeping a second chat frame mounted. They are measured when a
+// frame is mounted or parked, never on live mutations. The live chat is bounded by
+// _trimChatNodes in between.
+const _CHAT_PARK_MAX_ELEMENTS = 8000;
+const _CHAT_FRAMES_MAX_ELEMENTS = 15000;
+
 function _chatTreeSize(node) {
-    if (!node.hasChildNodes()) return 1;
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_ALL);
-    let count = 1;
-    while (walker.nextNode()) ++count;
-    return count;
+    return 1 + node.querySelectorAll('*').length;
 }
 
-function _trackChatNodeBudget(chat, records) {
-    let count = chat._nodeCount || 1;
-    for (const record of records) {
-        for (const node of record.removedNodes) count -= _chatTreeSize(node);
-        for (const node of record.addedNodes) count += _chatTreeSize(node);
-    }
-    chat._nodeCount = Math.max(1, count);
-    if (_parkedChat && count + _parkedChat.chat._nodeCount > 30000) _disposeParkedChat();
+function _measureChatFrame(chat) {
+    chat._nodeCount = _chatTreeSize(chat);
+    if (_parkedChat && chat._nodeCount + _parkedChat.chat._nodeCount > _CHAT_FRAMES_MAX_ELEMENTS) _disposeParkedChat();
 }
 
 function _suspendChatBindings(chat) {
@@ -7010,7 +6901,7 @@ function _canParkChat(chat, entry) {
         && (preview ? preview.entry === entry : _chatSnapshotReady && entry.sessionId === _chatSessionId)
         && entry.rows.at(-1)?.id === meta?.lastId && entry.rows[0]?.id === meta?.firstId
         && _chatCoverage(entry.rows, entry.hasMore) && !chat.dataset.offlineSnapshot
-        && !chat._trimmed && chat._nodeCount <= 16000 && !streamBubble && !_streamDeferredFinal
+        && !chat._trimmed && chat._nodeCount <= _CHAT_PARK_MAX_ELEMENTS && !streamBubble && !_streamDeferredFinal
         && !(typeof _sealedStreamFragments !== 'undefined' && _sealedStreamFragments.length)
         && !_codexLiveThoughts.size && !_pendingCodexToolUpdates.size && !_pendingAcpToolInputs.size
         && !localMessages.size && !chat.querySelector(
@@ -7052,13 +6943,13 @@ function _switchChatPanel(scope, agent) {
     // Managed frames must come out before counting nodes and testing parking.
     // Other frames still veto parking.
     window.suspendVisuals?.(chat);
-    _trackChatNodeBudget(chat, chat._chatMutation?.takeRecords() || []);
+    _measureChatFrame(chat);
     const target = _lookupChatSnapshot(scope, agent);
     const incoming = target && _parkedChat?.entry === target && _parkedChat.chat.isConnected ? _parkedChat : null;
     const entry = chat._snapshot;
     const staged = chat._preview;
     const park = entry !== target && _canParkChat(chat, entry)
-        && (!incoming || chat._nodeCount + incoming.chat._nodeCount <= 30000);
+        && (!incoming || chat._nodeCount + incoming.chat._nodeCount <= _CHAT_FRAMES_MAX_ELEMENTS);
     if (entry) entry.inactiveAt = Date.now();
     if (incoming) _parkedChat = null;
     else if (park) _disposeParkedChat();
@@ -7152,8 +7043,7 @@ function _mountChatMemoryPreview(chat, entry, receipt, receiptSession) {
         chat, entry, indices: _suspendChatIndices(), meta: chatLogs[entry.agent],
         follow: !divider, trimLimit: _chatTrimLimit, top: chat.scrollTop, width: chat.clientWidth,
     };
-    chat._nodeCount = _chatTreeSize(chat);
-    _trackChatNodeBudget(chat, []);
+    _measureChatFrame(chat);
     _showChatFramePreview(frame);
     return frame;
 }
@@ -7165,8 +7055,7 @@ function _updateParkedChatPreview(frame) {
         _chatTrimLimit = frame.trimLimit;
         _appendChatFrame(frame, append);
         frame.indices = _suspendChatIndices();
-        frame.chat._nodeCount = _chatTreeSize(frame.chat);
-        _trackChatNodeBudget(frame.chat, []);
+        _measureChatFrame(frame.chat);
     }
     _scrollChatFrame(frame);
 }
@@ -7206,10 +7095,9 @@ function _showChatFor(name, scope, options = {}) {
 
 async function _loadChatFor(name, scope, options) {
     if (!name || !scope) return false;
-    _cancelChatPrefetch(scope, name);
     if (_TG_READ_ACK_ENABLED) _leaveTgReadView();
     const preserveExisting = Boolean(options && options.preserveExisting);
-    if (eventSource) _closeEventSource();
+    _closeEventSource({reconnect: true});
     if (_chatLoadController) _chatLoadController.abort();
     const controller = new AbortController();
     const generation = ++_chatLoadGeneration;
@@ -7253,14 +7141,15 @@ async function _loadChatFor(name, scope, options) {
         }
     };
     controller.signal.addEventListener('abort', clearSlowFallback, {once: true});
-    const showOfflineFallbackIfAvailable = () => {
+    const showOfflineFallbackIfAvailable = (stale = false) => {
+        stale = stale && navigator.onLine !== false;
         if (!_chatLoadIsCurrent(generation, name, scope) || _chatSnapshotReady) return false;
         const curChat = $('#chat');
         if (hasRenderedSameSession && (!preview || preview === curChat?._preview)) {
             $('#chat-sync-hint')?.remove();
             curChat.dataset.offlineSnapshot = '1';
             curChat.setAttribute('aria-busy', 'false');
-            _showChatOfflineBanner(true);
+            _showChatOfflineBanner(true, stale);
             return true;
         }
         if (curChat
@@ -7268,13 +7157,13 @@ async function _loadChatFor(name, scope, options) {
             && curChat.dataset.scope === scope
             && curChat.dataset.offlineSnapshot === '1'
             && curChat.querySelector('[data-chat-log-id], .chat-user, .chat-bot')) {
-            _showChatOfflineBanner(true);
+            _showChatOfflineBanner(true, stale);
             return true;
         }
         const saved = _loadChatOfflineSnapshot(scope, name);
         const expected = _sessionIds[_chatPositionKey(scope, name)] || knownSession;
         if (!saved || (expected && saved.sessionId !== expected)) return false;
-        return _renderChatOfflineSnapshot(name, scope, saved);
+        return _renderChatOfflineSnapshot(name, scope, saved, stale);
     };
 
     _showChatOfflineBanner(false);
@@ -7300,7 +7189,7 @@ async function _loadChatFor(name, scope, options) {
                 && (!curChat.children.length || curChat.querySelector(':scope > .chat-load-state')),
             );
             if (hasRenderedSameSession || stillLoadingEmpty) {
-                showOfflineFallbackIfAvailable();
+                showOfflineFallbackIfAvailable(true);
             }
         }, _CHAT_OFFLINE_FALLBACK_DELAY_MS);
     }
@@ -7336,8 +7225,7 @@ async function _loadChatFor(name, scope, options) {
         if (promote) _promoteChatFrame(preview, fetchMeta);
         else _renderHistory(name, rows, fetchMeta || {});
         if (!freshChat.dataset.positionReady) {
-            if (!promote || fetchMeta.append.length) freshChat._nodeCount = _chatTreeSize(freshChat);
-            _trackChatNodeBudget(freshChat, []);
+            _measureChatFrame(freshChat);
             initChatPositionMemory();
             initChatTimeline();
         }
@@ -7394,7 +7282,7 @@ async function _loadChatFor(name, scope, options) {
             _denyChatHistory(scope, name, error);
             return false;
         }
-        if (showOfflineFallbackIfAvailable()) {
+        if (showOfflineFallbackIfAvailable(Boolean(error.status))) {
             return false;
         }
         _showChatOfflineBanner(false);
@@ -7460,6 +7348,15 @@ async function refreshPulse(scope, force = false) {
     }
 }
 
+// The card belongs to one project. Hide it on a scope change and reject its late
+// replies. The ordinary list poll loads the next project's card.
+function _invalidatePulse() {
+    ++pulseRequest;
+    pulseRefreshAt = 0;
+    const card = document.getElementById('pulse-card');
+    if (card) card.hidden = true;
+}
+
 async function onOrchestratorChange(event, agent = null) {
     saveDraft();
     if (currentScope && selectedAgent && _chatSnapshotReady && _chatFollow && _chatAtBottom()) {
@@ -7474,6 +7371,7 @@ async function onOrchestratorChange(event, agent = null) {
     const picker = $('#orch-picker');
     const opt = picker.selectedOptions[0];
     const nextAgent = agent || opt?.dataset?.name || null;
+    _invalidatePulse();
     _switchChatPanel(picker.value, nextAgent);
     currentScope = picker.value || null;
     // V-621: чипы тегов другого оркестратора не должны пережить переключение scope.
@@ -7482,13 +7380,15 @@ async function onOrchestratorChange(event, agent = null) {
     currentSessions = [];
     selectedAgent = nextAgent;
     if (currentScope && selectedAgent) {
-        localStorage.setItem('lastOrchScope', currentScope);
-        localStorage.setItem('lastOrchName', opt.dataset.name);
+        try {
+            localStorage.setItem('lastOrchScope', currentScope);
+            localStorage.setItem('lastOrchName', opt.dataset.name);
+        } catch {}  // a full or blocked storage must not stop navigation
     }
     // Dispatch the primary GET before presence, sidebar work and optional panels.
     _showChatFor(selectedAgent, currentScope);
     $('#agent-list')?.replaceChildren();
-    void refreshPulse(currentScope, true);
+    _flushChatOfflineSnapshots();
     window.OrchestraOwnerActivity?.setScope(currentScope);
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateAgentInfo(null);
@@ -8704,6 +8604,18 @@ let _refreshGeneration = 0;
 async function refreshSessions(opts = {}) {
     const force = Boolean(opts && opts.force);
     if (refreshInProgress && !force) return;
+    // Capture scope at call time — guard below checks it didn't change while we were fetching
+    const capturedScope = currentScope;
+    // Join the same scope's running refresh. One older than a request timeout may sit on
+    // a socket that died while the machine slept, so that one is replaced.
+    const running = () => refreshInProgress && refreshController?.scope === capturedScope
+        && Date.now() - refreshController.startedAt < _API_TIMEOUT_MS && refreshController.flight;
+    if (running()) {
+        // It may have started before a recovery and failed with the outage. Then the callers
+        // that joined it share one more attempt.
+        if (await running() || currentScope !== capturedScope) return;
+        if (running()) return void await running();
+    }
     const gen = ++_refreshGeneration;
     refreshInProgress = true;
     // Abort previous in-flight refresh so stale responses don't overwrite newer data
@@ -8711,8 +8623,11 @@ async function refreshSessions(opts = {}) {
     const controller = new AbortController();
     refreshController = controller;
     const signal = controller.signal;
-    // Capture scope at call time — guard below checks it didn't change while we were fetching
-    const capturedScope = currentScope;
+    let settle;
+    controller.flight = new Promise(resolve => { settle = resolve; });
+    controller.scope = capturedScope;
+    controller.startedAt = Date.now();
+    let refreshed = false;
 
     try {
         if (!capturedScope) return;
@@ -8732,6 +8647,7 @@ async function refreshSessions(opts = {}) {
         snapshotSave(`sessions:${capturedScope}`, {sessions, stats});
         Connection.clear('sessions');
         Connection.clear('stats');
+        refreshed = true;
 
         // Список оркестраторов нужен для меток непрочитанного по ЧУЖИМ вкладкам, но он
         // весит 55 КБ и раньше тянулся каждые 3 с вместе с сессиями — 1.1 МБ в минуту на
@@ -8746,7 +8662,6 @@ async function refreshSessions(opts = {}) {
                 _orchListApplied = request;
                 const freshOrchs = allFreshOrchs.filter(o => !o.parent_name);
                 _markUnreadTurns(orchData, freshOrchs);
-                const previous = orchData.map(({scope, name, id, last_log_id}) => ({scope, name, id, last_log_id}));
                 for (const fo of freshOrchs) {
                     _noteChatSession(fo.scope, fo.name, fo.id);
                     const existing = orchData.find(o => o.name === fo.name && o.scope === fo.scope);
@@ -8762,7 +8677,6 @@ async function refreshSessions(opts = {}) {
                         if ('total_turns' in fo) existing.total_turns = fo.total_turns;
                     }
                 }
-                _prefetchUpdatedChats(previous, freshOrchs);
                 updateOrchTabDots();
             }
         } catch (e) {
@@ -8775,6 +8689,11 @@ async function refreshSessions(opts = {}) {
             const agentSession = sessions.find(s => s.name === selectedAgent);
             if (agentSession) {
                 updateStopButton(agentSession.status);
+                // Once connected, the stream supersedes possibly older poll responses.
+                if (typeof applyPendingToolWait === 'function' && !eventSource?._sessionReceived
+                    && (!_chatSessionId || agentSession.id === _chatSessionId) && agentSession.scope === currentScope) {
+                    applyPendingToolWait(selectedAgent, agentSession.pending_tool_wait, agentSession.server_time);
+                }
                 if ('compaction' in agentSession && typeof applyCompactionState === 'function') {
                     applyCompactionState(selectedAgent, agentSession.compaction);
                 }
@@ -8782,7 +8701,7 @@ async function refreshSessions(opts = {}) {
                     removeWaitingIndicator();
                 }
             }
-            if (!eventSource) connectSSE();
+            if (!eventSource && !_chatReconnectTimer) connectSSE();
         }
     } catch (e) {
         if (e.name !== 'AbortError' && !signal.aborted && gen === _refreshGeneration) {
@@ -8791,6 +8710,8 @@ async function refreshSessions(opts = {}) {
         }
     } finally {
         if (gen === _refreshGeneration) refreshInProgress = false;
+        controller.flight = null;
+        settle(refreshed);
     }
 }
 
@@ -9191,6 +9112,10 @@ const _API_RETRY_JITTER_MS = 800;
 // Мутации остаются на прежних 5 с: повтора у них нет (не идемпотентны), и работу на сервере
 // они делают ДО ответа — оборвать спавн воркера раньше значит соврать юзеру про неудачу.
 const _API_MUTATION_TIMEOUT_MS = 5000;
+// Every /send path shares this one deadline. A timeout does not prove rejection:
+// the server may have accepted the message before its reply was lost.
+const _API_SEND_TIMEOUT_MS = 15000;
+const _API_SEND_PATH = /^\/api\/sessions\/([^/?#]+)\/send(?:[?#]|$)/;
 const _API_MAX_CONCURRENT_GETS = 4;
 const _API_MAX_BACKGROUND_GETS = 3;
 
@@ -9287,8 +9212,9 @@ async function api(url, opts = {}) {
     const panelTimeout = (isGet || isHead) && _PANEL_TIMEOUTS.get(String(url).split('?')[0]);
     const priority = opts.priority === 'critical' ? 'critical' : panelTimeout ? 'panel' : 'normal';
     const attempts = panelTimeout ? 2 : (isGet && opts.timeoutMs === undefined) ? _API_ATTEMPTS : 1;
+    const sendMatch = opts.method?.toUpperCase() === 'POST' && _API_SEND_PATH.exec(String(url || ''));
     const timeoutMs = panelTimeout ? Math.min(panelTimeout, opts.timeoutMs ?? Infinity)
-        : opts.timeoutMs ?? (isGet ? _API_TIMEOUT_MS : _API_MUTATION_TIMEOUT_MS);
+        : opts.timeoutMs ?? (isGet ? _API_TIMEOUT_MS : sendMatch ? _API_SEND_TIMEOUT_MS : _API_MUTATION_TIMEOUT_MS);
     const pollKey = opts.pollKey;
     const onResponse = opts.onResponse;
     const requestOpts = {...opts};
@@ -9296,6 +9222,7 @@ async function api(url, opts = {}) {
     if (priority === 'critical') requestOpts.priority = 'high';
     else delete requestOpts.priority;
     delete requestOpts.timeoutMs;
+    delete requestOpts.optional;
     delete requestOpts.onResponse;
     for (let attempt = 1; ; attempt++) {
         let releaseGetPermit = null;
@@ -9355,20 +9282,17 @@ async function api(url, opts = {}) {
             releaseGetPermit?.();
         }
         if (!error) {
-            if (!isGet && String(opts.method || '').toUpperCase() === 'POST') {
-                const sendMatch = /^\/api\/sessions\/([^/?#]+)\/send(?:[?#]|$)/.exec(String(url || ''));
-                if (sendMatch) {
-                    let targetName = '';
-                    try { targetName = decodeURIComponent(sendMatch[1]); } catch { targetName = sendMatch[1]; }
-                    let targetScope = currentScope || '';
-                    if (typeof opts.body === 'string') {
-                        try {
-                            const parsedBody = JSON.parse(opts.body);
-                            if (parsedBody && typeof parsedBody.scope === 'string') targetScope = parsedBody.scope;
-                        } catch {}
-                    }
-                    setTimeout(() => _syncDraftAfterSend(targetScope, targetName), 0);
+            if (sendMatch) {
+                let targetName = '';
+                try { targetName = decodeURIComponent(sendMatch[1]); } catch { targetName = sendMatch[1]; }
+                let targetScope = currentScope || '';
+                if (typeof opts.body === 'string') {
+                    try {
+                        const parsedBody = JSON.parse(opts.body);
+                        if (parsedBody && typeof parsedBody.scope === 'string') targetScope = parsedBody.scope;
+                    } catch {}
                 }
+                setTimeout(() => _syncDraftAfterSend(targetScope, targetName), 0);
             }
             return data;
         }
@@ -9387,9 +9311,14 @@ async function api(url, opts = {}) {
             if (broken && attempts > 1) {
                 // Background polls report 1 logical slow failure so Connection's SLOW_FAILS_TO_WARN
                 // suppresses single-poll hiccups instead of flashing the top banner every time.
-                const reportedAttempts = priority === 'critical' ? attempts : 1;
+                const reportedAttempts = priority === 'critical' && !opts.optional ? attempts : 1;
                 Connection.fail(url, new DOMException('signal timed out', 'TimeoutError'), reportedAttempts);
-            } else if (transient) Connection.fail(url, error, attempt);
+            } else if (transient) {
+                // One failed background read stays with its own panel until something confirms the loss.
+                // So does an optional one, such as an older page of a chat that is already shown.
+                if (isGet && (opts.optional || priority !== 'critical')) Connection.failPoll(url, error);
+                else Connection.fail(url, error, attempt);
+            }
             throw error;
         }
         const pause = Math.round(Math.random() * _API_RETRY_JITTER_MS);

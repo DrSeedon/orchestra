@@ -28,11 +28,21 @@ window.Connection = (() => {
     let lastDegradedHealAt = 0;
     let degradedHealTimer = null;
     const DEGRADED_HEAL_COOLDOWN_MS = 4000;
+    // A failed background read means an outage only if nothing has answered for this long.
+    const POLL_LOSS_MS = 10000;
+    let lastHealthyAt = Date.now();
     let wasDown = false;
     let reconnecting = false;
     let recovering = false;
     let heartbeatSequence = 0;
     let lastSettledHeartbeat = 0;
+
+    // Jittered exponential backoff for stream reconnects and outage probes: 1-2 s,
+    // 2-4 s, 4-8 s and so on, never above capMs.
+    function retryDelay(attempt, capMs = 30000) {
+        const ceiling = Math.min(capMs, 1000 * 2 ** Math.max(1, attempt));
+        return Math.round(ceiling / 2 + Math.random() * ceiling / 2);
+    }
 
     // Keep heartbeat transport diagnostics without letting a build probe
     // hold the chat offline or keep a resolved stream warning alive.
@@ -59,11 +69,18 @@ window.Connection = (() => {
             return;
         }
         lastDegradedHealAt = Date.now();
-        try { window._resetPollBackoff?.(); } catch {}
         const healStartedAt = Date.now();
         const tasks = [];
         const agent = typeof selectedAgent === 'string' && selectedAgent;
         const historyPath = agent && `/api/sessions/${encodeURIComponent(agent)}/logs`;
+        // Other endpoints cannot vouch for a history load in progress or a stream still down.
+        const streamPath = agent && `/api/sessions/${encodeURIComponent(agent)}/stream`;
+        const unresolved = key => (key === historyPath && _chatLoading)
+            || (key === streamPath && typeof eventSource !== 'undefined' && !eventSource?._opened);
+        const recovered = () => {
+            set('online', {reason: '', path: '', message: ''});
+            try { window._resetPollBackoff?.(); } catch {}
+        };
         const failedHistory = (historyPath && state.failures.has(historyPath))
             || state.failures.has('recovery/chat');
         if (failedHistory && !_chatLoading) {
@@ -106,22 +123,20 @@ window.Connection = (() => {
             tasks.push(Promise.resolve().then(() => checkPendingRestart()));
         }
         if (!tasks.length) {
-            if (failedHistory && _chatLoading) return;
+            if ([...state.failures.keys()].some(unresolved)) return;
             state.failures.clear();
-            if (!state.stale.size) set('online', {reason: '', path: '', message: ''});
+            if (!state.stale.size) recovered();
             return;
         }
         void Promise.allSettled(tasks).then(() => {
             if (state.phase !== 'degraded' || state.reason === 'restart_failed') return;
             if (!state.stale.size) {
                 for (const [key, entry] of [...state.failures.entries()]) {
-                    if (key === historyPath && _chatLoading) continue;
+                    if (unresolved(key)) continue;
                     if (!entry || entry.at < healStartedAt) state.failures.delete(key);
                 }
             }
-            if (!firstFailure() && !state.stale.size) {
-                set('online', {reason: '', path: '', message: ''});
-            }
+            if (!firstFailure() && !state.stale.size) recovered();
         });
     }
 
@@ -471,8 +486,17 @@ window.Connection = (() => {
         }
     }
 
+    // One background read can fail on its own. Only a corroborated loss takes the whole
+    // dashboard offline: no network, or no healthy reply from any endpoint. Otherwise it
+    // counts as a slow reply, so a persistent failure still raises a warning.
+    function failPoll(url, error) {
+        const lost = navigator.onLine === false || Date.now() - lastHealthyAt > POLL_LOSS_MS;
+        fail(url, lost ? error : {name: 'TimeoutError', message: String(error?.message || '')}, 1);
+    }
+
     function ok(url) {
         consecutiveFailures = 0;
+        lastHealthyAt = Date.now();
         const p = pathOf(url);
         slowCounts.delete(p);
         state.lastOkAt = Date.now();
@@ -492,12 +516,11 @@ window.Connection = (() => {
             wasDown = false;
             reconnecting = false;
             set('online', {reason: '', path: '', message: ''});
-        }
-        if (wasDown && !restartPending && state.phase !== 'restarting') {
+            // Queued sends keep their own backoff. Only a confirmed recovery wakes them.
+            try { window._retryOfflineQueues?.(); } catch {}
+        } else if (wasDown && !restartPending && state.phase !== 'restarting') {
             reconnecting = false;
             void recover();
-        } else {
-            try { window._retryOfflineQueues?.(); } catch {}
         }
     }
 
@@ -794,8 +817,8 @@ window.Connection = (() => {
     }
 
     async function reconnectLoop() {
-        while (reconnecting) {
-            await new Promise(resolve => setTimeout(resolve, 2000));
+        for (let attempt = 1; reconnecting; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, retryDelay(document.hidden ? Infinity : attempt, 8000)));
             if (!reconnecting) return;
             await heartbeat();
             if (state.phase === 'online' || state.phase === 'recovering') reconnecting = false;
@@ -807,7 +830,7 @@ window.Connection = (() => {
     }
 
     return {
-        state, drain, ownsErrors, set, observe, fail, ok, setRestarting, restartFromBody,
+        state, drain, ownsErrors, set, observe, fail, failPoll, ok, retryDelay, setRestarting, restartFromBody,
         restartAttempt, stale, clear, recover, heartbeat, init, beginSwitch,
         showBuildBanner, hideBuildBanner, reloadPreservingDrafts, parseDrainHeader,
         resetForTest() {
@@ -833,6 +856,7 @@ window.Connection = (() => {
             state.stale.clear();
             slowCounts.clear();
             consecutiveFailures = 0;
+            lastHealthyAt = Date.now();
             lastGenerationRecoverAt = 0;
             generationStart = null;
         },

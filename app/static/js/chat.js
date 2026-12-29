@@ -62,6 +62,11 @@ function _isTransientSendError(error) {
         || msg.includes('network error');
 }
 
+// No HTTP status means the server may have accepted the message before its reply was lost.
+function _isUnconfirmedSendError(error) {
+    return !Number(error?.status) && ['TimeoutError', 'TypeError'].includes(error?.name);
+}
+
 function _composeQueuedMessage(text, paths) {
     const cleanText = String(text || '').trim();
     const extraPaths = [...new Set(paths || [])].filter(p => p && !cleanText.includes(p));
@@ -85,7 +90,8 @@ function _activeComposerUploadsFor(scope, agent) {
 function _hasQueuedSendsForSession(scope, agent) {
     const s = scope || '';
     const a = agent || '';
-    return _pendingSendQueue.some(q => !q.cancelled && !q.reconciled && !q.sent && q.scope === s && q.agent === a);
+    return _pendingSendQueue.some(q => !q.cancelled && !q.reconciled && !q.sent && q.status !== 'unconfirmed'
+        && q.scope === s && q.agent === a);
 }
 
 function _appendUploadedPathToDraft(scope, agent, path, url) {
@@ -167,6 +173,7 @@ function _retryPendingSend(clientMsgId) {
     if (item.attachments.some(att => !att.cancelled && att.tooLarge)) return;
     item.attempt = 0;
     item.errorMessage = '';
+    if (item.status === 'unconfirmed') item.status = 'waiting_network';
     if (item.retryTimer) {
         clearTimeout(item.retryTimer);
         item.retryTimer = null;
@@ -191,6 +198,8 @@ function _pendingBadgeText(item) {
     if (item.status === 'uploading') return T('⏳ Uploading…');
     if (item.status === 'sent') return T('✅ Sent');
     if (item.status === 'error') return T('Send failed: {message}', {message: item.errorMessage || T('unknown error')});
+    if (item.status === 'unconfirmed') return T('Acceptance unconfirmed');
+    if (item.unconfirmed && !_isBrowserOffline()) return T('Acceptance unconfirmed · retrying');
     return T('⏳ Waiting for network');
 }
 
@@ -314,10 +323,14 @@ function _updatePendingSendBubble(item) {
     }
 
     const badge = el.querySelector('.chat-pending-badge');
-    if (badge) badge.textContent = _pendingBadgeText(item);
+    if (badge) {
+        badge.textContent = _pendingBadgeText(item);
+        badge.title = item.status === 'unconfirmed'
+            ? T('No reply arrived in time. The message may already be accepted. Check the chat before sending it again.') : '';
+    }
     const retryBtn = el.querySelector('.chat-pending-retry');
     if (retryBtn) retryBtn.hidden = item.attachments.some(att => !att.cancelled && att.tooLarge)
-        || !(item.status === 'waiting_network' || item.status === 'error');
+        || !['waiting_network', 'error', 'unconfirmed'].includes(item.status);
     const cancelBtn = el.querySelector('.chat-pending-footer .chat-pending-cancel');
     if (cancelBtn) cancelBtn.hidden = item.sent || item.sending;
 }
@@ -367,6 +380,8 @@ function _enqueuePendingSend({scope, agent, afterTurn = false, text = '', attach
         reconciled: false,
         cancelled: false,
         finalMessage: '',
+        unconfirmed: false,
+        afterLogId: 0,
         attempt: 0,
         retryTimer: null,
         errorMessage: '',
@@ -420,7 +435,33 @@ function _schedulePendingSendRetry(item) {
     }, delay);
 }
 
+// An unconfirmed send may be in the log already. Only a newer row with exactly this
+// text settles it: an older identical message proves nothing.
+function _confirmsPendingSend(item, row) {
+    if (!item.unconfirmed || (row.origin && !['user', 'unknown'].includes(row.origin))
+        || !(Number(row.id) > item.afterLogId)) return false;
+    const text = String(row.display_content ?? row.content ?? '');
+    return text === item.finalMessage || text.endsWith(`] ${item.finalMessage}`);
+}
+
+// Infinity when unknown: keeping a delivered message visible is safer than hiding a lost one.
+function _lastSeenLogId(scope, agent) {
+    if (scope === (currentScope || '') && agent === selectedAgent
+        && typeof _chatSnapshotReady !== 'undefined' && _chatSnapshotReady) return chatLogs[agent]?.lastId || 0;
+    const orch = typeof orchData !== 'undefined' && orchData.find(o => o.scope === scope && o.name === agent);
+    return orch?.last_log_id ?? Infinity;
+}
+
+function _markSendUnconfirmed(item, afterLogId) {
+    if (!item.unconfirmed) item.afterLogId = afterLogId;  // the first attempt may be the accepted one
+    item.unconfirmed = true;
+    if (item.scope !== (currentScope || '') || item.agent !== (selectedAgent || '')) return;
+    const rows = $('#chat')?._snapshot?.rows || [];
+    if (rows.some(row => row.type === 'user_message' && _confirmsPendingSend(item, row))) _finalizeAndRemovePendingSend(item);
+}
+
 async function _dispatchQueuedSendItem(item) {
+    const afterLogId = _lastSeenLogId(item.scope, item.agent);
     try {
         window.OrchestraOwnerActivity?.noteActivity('dashboard_send', {immediate: true});
         const result = await api(`/api/sessions/${encodeURIComponent(item.agent)}/send`, {
@@ -431,7 +472,6 @@ async function _dispatchQueuedSendItem(item) {
                 channel: 'dashboard',
                 after_turn: item.afterTurn,
             }),
-            signal: AbortSignal.timeout(15000),
         });
         item.sending = false;
         item.sent = true;
@@ -452,7 +492,18 @@ async function _dispatchQueuedSendItem(item) {
             _finalizeAndRemovePendingSend(item);
             return;
         }
-        if (_isTransientSendError(error)) {
+        if (_isUnconfirmedSendError(error)) {
+            _markSendUnconfirmed(item, afterLogId);
+            if (item.reconciled) {
+                _processPendingSendQueue(item.scope, item.agent);
+                return;
+            }
+        }
+        if (error?.name === 'TimeoutError' && !_isBrowserOffline()) {
+            item.status = 'unconfirmed';
+            _updatePendingSendBubble(item);
+            _processPendingSendQueue(item.scope, item.agent);
+        } else if (_isTransientSendError(error)) {
             item.status = 'waiting_network';
             _updatePendingSendBubble(item);
             if (!_isBrowserOffline()) {
@@ -469,7 +520,8 @@ async function _dispatchQueuedSendItem(item) {
 function _processPendingSendQueue(targetScope = null, targetAgent = null) {
     const pairs = new Map();
     for (const item of _pendingSendQueue) {
-        if (item.cancelled || item.reconciled || item.sent) continue;
+        // Resending an unconfirmed message could duplicate it. That is the user's decision.
+        if (item.cancelled || item.reconciled || item.sent || item.status === 'unconfirmed') continue;
         if (targetScope !== null && item.scope !== (targetScope || '')) continue;
         if (targetAgent !== null && item.agent !== (targetAgent || '')) continue;
         const key = `${item.scope}\u0000${item.agent}`;
@@ -567,8 +619,8 @@ function _reconcilePendingSendOnEcho(scope, agent, logRow) {
         && !item.reconciled
         && item.scope === s
         && item.agent === a
-        && (item.sent || item.sending)
-        && _pendingSendMatchesLogContent(item, logRow.content),
+        && (((item.sent || item.sending) && _pendingSendMatchesLogContent(item, logRow.content))
+            || _confirmsPendingSend(item, logRow)),
     );
     if (!match) return false;
     match.sent = true;
@@ -586,7 +638,8 @@ function _reconcileAndMountPendingSendsForChat(scope, agent, serverRows = []) {
     for (const item of [..._pendingSendQueue]) {
         if (item.cancelled || item.reconciled) continue;
         if (item.scope !== s || item.agent !== a) continue;
-        if ((item.sent || item.sending) && recentUserRows.some(r => _pendingSendMatchesLogContent(item, r.content))) {
+        if (recentUserRows.some(r => ((item.sent || item.sending) && _pendingSendMatchesLogContent(item, r.content))
+            || _confirmsPendingSend(item, r))) {
             item.sent = true;
             item.sending = false;
             _finalizeAndRemovePendingSend(item);
@@ -692,6 +745,7 @@ async function sendChat(options = {}) {
     }
 
     let local = null;
+    const afterLogId = _lastSeenLogId(targetScope, targetName);
     if (actionButton) actionButton.disabled = true;
     let afterTurnDraft = null;
     try {
@@ -711,7 +765,6 @@ async function sendChat(options = {}) {
         const result = await api(`/api/sessions/${encodeURIComponent(targetName)}/send`, {
             method: 'POST',
             body: JSON.stringify({ message: msg, scope: targetScope, channel: "dashboard", after_turn: afterTurn }),
-            signal: AbortSignal.timeout(15000),
         });
         // saveDraft runs before selection resets. A late acceptance also owns
         // that exact saved draft, but never another scope's or a newer draft.
@@ -732,7 +785,8 @@ async function sendChat(options = {}) {
     } catch (e) {
         // The stream can confirm delivery before the HTTP request fails.
         if (local?.confirmed) return;
-        if (_isTransientSendError(e)) {
+        const timedOut = e.name === 'TimeoutError' && !_isBrowserOffline();
+        if (timedOut || _isTransientSendError(e)) {
             if (!afterTurn) {
                 _discardLocalMessage(local);
             } else if (isCurrent()) {
@@ -745,12 +799,15 @@ async function sendChat(options = {}) {
                 afterTurn,
                 text: msg,
                 attachments: [],
-                initialStatus: 'waiting_network',
+                initialStatus: timedOut ? 'unconfirmed' : 'waiting_network',
             });
-            if (!_isBrowserOffline()) _schedulePendingSendRetry(queuedItem);
+            queuedItem.finalMessage = msg;
+            if (_isUnconfirmedSendError(e)) _markSendUnconfirmed(queuedItem, afterLogId);
+            _updatePendingSendBubble(queuedItem);
+            if (!timedOut && !queuedItem.reconciled && !_isBrowserOffline()) _schedulePendingSendRetry(queuedItem);
             return;
         }
-        if (!isCurrent() || e.name === 'TimeoutError') return;
+        if (!isCurrent()) return;
         if (localMessages.delete(local) && !localMessages.size) removeWaitingIndicator();
         addChatEntry(e.name === 'RestartPendingError' ? 'notification' : 'error', e.message);
     } finally {
@@ -1117,7 +1174,6 @@ async function _sendVoiceMessage(message, target) {
                 channel: 'dashboard',
                 after_turn: false,
             }),
-            signal: AbortSignal.timeout(15000),
         });
         _voicePendingMessage = null;
         const draft = drafts[target.sessionName] || {text: '', images: []};
@@ -1147,7 +1203,9 @@ async function _sendVoiceMessage(message, target) {
         _showVoiceError('');
         _voiceSessionActive = false;
     } catch (error) {
-        _voiceDraftPanel('error', T('Voice message send failed: {error}', {error: error.message}));
+        _voiceDraftPanel('error', _isUnconfirmedSendError(error)
+            ? T('Acceptance unconfirmed. Check the chat before sending again.')
+            : T('Voice message send failed: {error}', {error: error.message}));
         _voiceSessionActive = true;
     } finally {
         if (sendButton && selectedAgent === target.sessionName && currentScope === target.scope) updateInputState();
@@ -2348,6 +2406,40 @@ function applyCompactionState(name, state) {
     paint();
     el.classList.remove('hidden');
     _compactionClock = setInterval(paint, 1000);
+}
+
+// A sent message can wait behind an open tool, or before the turn produces anything.
+// The server owns the start time, so the clock survives a reconnect or reload.
+function applyPendingToolWait(name, state, serverTime) {
+    if (name !== selectedAgent) return;
+    let el = $('#tool-wait-indicator');
+    if (!el) {
+        const anchor = state && $('#compaction-indicator');
+        if (!anchor) return;
+        el = anchor.cloneNode(false);
+        el.id = 'tool-wait-indicator';
+        el.setAttribute('role', 'timer');
+        el.removeAttribute('aria-live');
+        anchor.after(el);
+    }
+    if (el._waitClock != null) clearInterval(el._waitClock);
+    el._waitClock = null;
+    if (!Number.isFinite(state?.waiting_since)) {
+        el.classList.add('hidden');
+        el.textContent = '';
+        return;
+    }
+    const tool = state.tool_name && state.tool_name + (state.tool_count > 1 ? ` +${state.tool_count - 1}` : '');
+    const offset = Number.isFinite(serverTime) ? serverTime - Date.now() / 1000 : 0;
+    const paint = () => {
+        const seconds = Math.max(0, Math.floor(Date.now() / 1000 + offset - state.waiting_since));
+        const elapsed = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+        el.textContent = tool ? T('Waiting for {tool} to finish · {elapsed}', {tool, elapsed})
+            : T('Message queued, waiting for the agent · {elapsed}', {elapsed});
+    };
+    paint();
+    el.classList.remove('hidden');
+    el._waitClock = setInterval(paint, 1000);
 }
 
 // Asks, never blocks: stopping restarts the compaction from scratch.
@@ -3627,6 +3719,7 @@ function resetChatTransientState() {
     _resetChatFrameState();
     // The previous agent's compaction must not paint the next chat or make its Stop ask.
     applyCompactionState(selectedAgent, null);
+    if (typeof applyPendingToolWait === 'function') applyPendingToolWait(selectedAgent, null);
 }
 
 // A fresh snapshot replaces the DOM even on same-agent retry, 304 or tool-view
