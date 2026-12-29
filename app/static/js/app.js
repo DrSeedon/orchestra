@@ -558,15 +558,18 @@ function _captureChatReadFrontier(options = {}) {
         const rect = node.getBoundingClientRect();
         if (rect.height <= 0 || rect.width <= 0) continue;
         lastStampedId = Math.max(lastStampedId || 0, id);
-        if (rect.bottom <= bounds.bottom + 2 && _isAssistantChatNode(node)) endedReplyId = Math.max(endedReplyId || 0, id);
+        if (rect.bottom <= bounds.bottom + 2 && typeof _isAssistantChatNode === 'function' && _isAssistantChatNode(node)) endedReplyId = Math.max(endedReplyId || 0, id);
         if (rect.top < bounds.bottom - 1 && rect.bottom > bounds.top + 1) {
             lastVisibleId = Math.max(lastVisibleId || 0, id);
         }
     }
     // Trailing service rows or an unloaded gap can keep the reader off the confirmed end.
     // The newest reply is still read once its own end has been on screen.
-    if (activeOrch && !chat._deferredTail && _chatSnapshotReady) {
-        _recordReplySeen(activeOrch, trulyAtBottom ? _coveredReplyLogId(activeOrch, endedReplyId) : endedReplyId);
+    if (activeOrch && !chat._deferredTail && _chatSnapshotReady && typeof _recordReplySeen === 'function') {
+        const covered = trulyAtBottom && typeof _coveredReplyLogId === 'function'
+            ? _coveredReplyLogId(activeOrch, endedReplyId)
+            : endedReplyId;
+        _recordReplySeen(activeOrch, covered);
     }
     if (meta?.unreadGap) return;
     if (trulyAtBottom && lastStampedId) {
@@ -5075,14 +5078,13 @@ function _recordReplySeen(orch, replyId) {
     _clearCurrentScopeUnread(orch.scope);
 }
 
-const _unreadTabs = new Set(_loadUnreadScopes());
+let _unreadTabs = new Set(_loadUnreadScopes());
 
 // Every window rewrites the whole badge list. Adopt changes from the others, or a stale copy
 // here would bring back a badge that was already read there.
 if (typeof window !== 'undefined') window.addEventListener?.('storage', event => {
     if (event.key !== _UNREAD_SCOPES_KEY && event.key !== null) return;
-    _unreadTabs.clear();
-    for (const scope of _loadUnreadScopes()) _unreadTabs.add(scope);
+    _unreadTabs = new Set(_loadUnreadScopes());
     updateOrchTabDots();
 });
 
