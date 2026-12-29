@@ -650,6 +650,8 @@ async def _tell_compacting(sid: str, valid: list) -> None:
             "🗜 Codex сейчас сжимает контекст (обычно 1–4 минуты) — сообщение принято "
             "и дойдёт до агента, когда сжатие закончится.",
             thread_id=getattr(first, "message_thread_id", None),
+            important=True,
+            wait_result=False,  # Forward the input once the notice is queued.
         )
     except Exception as error:
         logger.warning("could not tell the user %s is compacting: %s", sid, err_text(error))
@@ -2221,7 +2223,13 @@ async def _tg_reserve_rate_slot(
                 return True
             if not wait_for_slot:
                 return None
-            await asyncio.sleep(wait)
+            try:
+                await asyncio.sleep(wait)
+            finally:
+                # Another sender (e.g. topic status) owns this slot even if
+                # the dispatcher timer fires first. Recheck on cancellation too.
+                if state.telemetry:
+                    state.wake.set()
         return False
 
 
@@ -2481,14 +2489,16 @@ def _tg_oldest_telemetry(state: _TgDeliveryState, now: float):
     return min(eligible, key=lambda item: item.enqueued_at) if eligible else None
 
 
-def _tg_drop_stale_cosmetics(state: _TgDeliveryState, now: float) -> None:
+def _tg_drop_stale_cosmetics(
+    state: _TgDeliveryState, now: float, telemetry_wait: float = 0,
+) -> None:
     if _TG_TELEMETRY_MAX_AGE <= 0:
         return
     expired_telemetry = [
         (key, item)
         for key, item in state.telemetry.items()
         if not item.in_flight
-        and now - item.enqueued_at >= _TG_TELEMETRY_MAX_AGE
+        and now + telemetry_wait - item.enqueued_at >= _TG_TELEMETRY_MAX_AGE
     ]
     for key, item in expired_telemetry:
         if state.telemetry.get(key) is item:
@@ -2522,36 +2532,25 @@ def _tg_next_telemetry_wait(state: _TgDeliveryState, now: float) -> float | None
     return min(waits) if waits else None
 
 
-def _tg_pick_next(state: _TgDeliveryState):
+def _tg_pick_next(state: _TgDeliveryState, *, telemetry_wait: float = 0):
     now = state.loop.time()
-    _tg_drop_stale_cosmetics(state, now)
-    telemetry = _tg_oldest_telemetry(state, now)
-    marker_sequence = _tg_first_ordered_sequence(state)
-    if (
-        state.reliable
-        and state.reliable[0].ordered
-        and marker_sequence == state.reliable[0].sequence
-    ):
-        preceding = [
-            item for item in state.telemetry.values()
-            if not item.in_flight and item.sequence < marker_sequence
-        ]
-        telemetry = min(preceding, key=lambda item: item.sequence) if preceding else None
-        if telemetry is not None:
-            telemetry.in_flight = True
-            return (
-                "telemetry",
-                telemetry,
-                telemetry.version,
-                telemetry.count,
-                telemetry.call_factory,
-                telemetry.future,
-            )
+    _tg_drop_stale_cosmetics(state, now, telemetry_wait)
     if state.reliable:
-        item = state.reliable.popleft()
-        state.space.set()
-        return ("reliable", item)
-    if telemetry:
+        head = state.reliable[0]
+        telemetry = None
+        if head.ordered and head.sequence == _tg_first_ordered_sequence(state):
+            telemetry = min(
+                (item for item in state.telemetry.values()
+                 if not item.in_flight and item.sequence < head.sequence),
+                key=lambda item: item.sequence, default=None,
+            )
+        if telemetry is None:
+            item = state.reliable.popleft()
+            state.space.set()
+            return ("reliable", item)
+    else:
+        telemetry = _tg_oldest_telemetry(state, now)
+    if telemetry and not telemetry_wait and not state.rate_lock.locked():
         telemetry.in_flight = True
         return (
             "telemetry",
@@ -2561,7 +2560,7 @@ def _tg_pick_next(state: _TgDeliveryState):
             telemetry.call_factory,
             telemetry.future,
         )
-    if state.optional:
+    if state.optional and not state.reliable:
         item = state.optional.popleft()
         if item.optional_kind == "image":
             state.optional_images -= 1
@@ -2572,10 +2571,17 @@ def _tg_pick_next(state: _TgDeliveryState):
 async def _tg_dispatch_chat(chat_id: int, state: _TgDeliveryState) -> None:
     try:
         while not state.stopped:
-            selected = _tg_pick_next(state)
+            # Keep telemetry coalescible until the slot opens. A reliable
+            # admission wakes us to reselect, including at ordered barriers.
+            wait = 0
+            if state.telemetry and _TG_TELEMETRY_MAX_AGE > 0:
+                wait = _tg_rate_wait(chat_id, state, state.loop.time())
+            selected = _tg_pick_next(state, telemetry_wait=wait)
             if selected is None:
                 state.wake.clear()
-                timeout = _tg_next_telemetry_wait(state, state.loop.time())
+                timeout = wait if wait and state.telemetry else _tg_next_telemetry_wait(
+                    state, state.loop.time(),
+                )
                 try:
                     if timeout is None:
                         await state.wake.wait()
@@ -2882,7 +2888,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
                          entities=None, important: bool = False,
                          telemetry_key=None, best_effort: bool = False,
                          batch_bucket=None, disable_link_preview: bool = False,
-                         on_split=None):
+                         on_split=None, *, wait_result: bool = True):
     # Тулы копятся в bucket и уезжают ОДНИМ сообщением: TG даёт 20 сообщений
     # на 60 с в группу, поэтому «каждый тул = своё сообщение» физически
     # недостижимо — без батча пачка вызовов теряется на rate-лимите, а при
@@ -2962,6 +2968,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
         call_factory=_send,
         best_effort=best_effort,
         optional_kind="mirror" if best_effort else None,
+        wait_result=wait_result,
     )
     if isinstance(result, asyncio.Future):
         if (
@@ -2993,6 +3000,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
                 chat_id,
                 _send_plain_queued,
                 label="send_message_plain",
+                important=important,
                 best_effort=best_effort,
                 optional_kind="mirror" if best_effort else None,
                 telemetry_key=(
@@ -5025,19 +5033,17 @@ async def stream_logs(orch_name: str, thread_id: int):
                         text = f"{'✅' if _ok else '❌'} Sub-agent {'done' if _ok else 'failed'}: {_desc}"
                     else:
                         continue
-                    # Якорь идёт по НАДЁЖНОЙ полосе: это единственная отметка «ход
-                    # окончен», и потерять её значит вернуть исходную жалобу.
-                    is_important = is_anchor or t in ("text", "error", "user_message")
+                    # Only user-facing rows reach this point. Progress and
+                    # background events have already been handled above.
                     if text and not is_anchor:
-                        delivery.optional = not is_important
-                        if primary_chat is not None and is_important:
+                        if primary_chat is not None:
                             await delivery.begin()
                         await _send_formatted_response(
                             primary_chat,
                             text,
                             thread_id,
                             orch_name=mirror_name,
-                            important=is_important,
+                            important=True,
                             raw_markdown=text, delivery=delivery, log_id=last_id,
                             filename_prefix=f"{orch_name}_{t}_{log['id']}",
                             telemetry_key_prefix=("stream", thread_id, log["id"]),
@@ -5048,12 +5054,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                         ):
                             await _primary_send(delivery, "anchor", _tg_send_safe,
                                 config["group_id"], converted, thread_id,
-                                entities=aio_ents, important=is_important,
-                                # Своя строка журнала — своё сообщение: по общему ключу
-                                # ("send_message", топик) очередь схлопывала РАЗНЫЕ тексты
-                                # в последний, и из трёх `subagent_end` веера юзер видел
-                                # один. Повтор той же строки (откат курсора) по-прежнему
-                                # схлопывается — ключ у неё тот же.
+                                entities=aio_ents, important=True,
                                 telemetry_key=("stream", thread_id, log["id"], chunk_no),
                             )
                             # Отмечаем СРАЗУ после доставки якоря, до зеркала: всё, что
@@ -5063,12 +5064,10 @@ async def stream_logs(orch_name: str, thread_id: int):
                             turn = _TurnState()
                             await _mirror_send(
                                 orch_name, converted, entities=aio_ents,
-                                important=is_important,
+                                important=True,
                             )
                     if _pending_turn_end_mention:
-                        # Отдельным сообщением, а не хвостом к ⚡: status идёт по
-                        # косметической полосе (important=False) и может быть дропнут,
-                        # а дропнутое уведомление хуже отсутствующего.
+                        # Уведомление уходит отдельно, даже если у хода нет якоря.
                         if TG_USER_MENTION:
                             reason = collapse_visuals(_notify_reason or "", log_url=_visual_log_url(attention_id))
                             for converted, aio_ents in _formatted_chunks(

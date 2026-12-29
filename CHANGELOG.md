@@ -15,6 +15,7 @@
 - **Fixed** Delivery failures and retries use indexed event lookups so large chat histories no longer block database writes during duplicate checks.
 
 - **Added** Project Pulse records 48 hours of shadow decisions for stalled work, reviewed feeds and approved tasks without starting model turns.
+- **Fixed** Telegram progress updates now coalesce while waiting for a send slot, and status notices and subagent completions use reliable delivery.
 
 - **Fixed** Task lookups and listings skip the writer lock and Git subprocesses when SQLite already reflects the current commit.
 - **Fixed** Dashboard tabs no longer return to unread after you view the newest reply. Blank replies, service rows below a reply, unloaded older history, another open window and a page reload no longer restore the badge. New visible replies still mark a tab, and the unread divider keeps its place.
