@@ -80,9 +80,8 @@ def quiet_until(row, now):
 
 def _dashboard_log(session_id, event_id, body):
     with db._conn() as connection:
-        exists = connection.execute("SELECT 1 FROM logs WHERE session_id=? AND event_id=?",
-                                    (session_id, event_id)).fetchone()
-    if not exists:
+        existing = db.log_id_for_event(connection, session_id, event_id)
+    if existing is None:
         db.add_log(session_id, datetime.now(timezone.utc), "text", body, event_id=event_id)
 
 

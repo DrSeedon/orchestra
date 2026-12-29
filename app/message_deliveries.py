@@ -75,6 +75,24 @@ def _ensure_failure_notice_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _insert_failure_warning(connection, row, event_id, content, origin, detail, *, require_scope=False):
+    # Warning IDs are global. The nonempty predicate enables idx_logs_event_id.
+    # An equal-ended range also permits a bounded seek if ANALYZE rejects
+    # equality because the sampled IDs were all identical.
+    connection.execute(
+        """INSERT INTO logs (session_id, ts, type, content, event_id, origin, origin_detail)
+           SELECT id, :ts, 'warning', :content, :event, :origin, :detail FROM sessions
+           WHERE id=:target AND (NOT :require_scope OR scope=:scope)
+             AND NOT EXISTS (
+                 SELECT 1 FROM logs WHERE event_id=:event AND event_id <> ''
+                   AND event_id BETWEEN :event AND :event
+             )""",
+        dict(ts=row["updated_at"], content=content, event=event_id, origin=origin, detail=detail,
+             target=row["target_session_id"], require_scope=require_scope,
+             scope=row["target_scope"] if require_scope else None),
+    )
+
+
 def record_delivery_failure(connection, row, *, initial: bool = False,
                             adopt_legacy: bool = False) -> None:
     """Persist direct/initial failure notification in the state-change transaction.
@@ -88,42 +106,31 @@ def record_delivery_failure(connection, row, *, initial: bool = False,
         # target chat even if the submitting process disconnected long ago.
         error = json.loads(row["error_json"] or "{}")
         event_id = f"send-failed:{row['delivery_id']}:{row['updated_at']}"
-        connection.execute(
-            """INSERT INTO logs (session_id, ts, type, content, event_id, origin, origin_detail)
-               SELECT id, ?, 'warning', ?, ?, 'platform', ? FROM sessions
-               WHERE id=? AND NOT EXISTS (SELECT 1 FROM logs WHERE event_id=?)""",
-            (row["updated_at"], f"Message delivery {row['delivery_id']} {row['state']}: "
-             f"{error.get('message', '')}", event_id,
-             MessageProvenance("platform", ("Orchestra",), "undelivered").to_storage()[1],
-             row["target_session_id"], event_id),
+        _insert_failure_warning(
+            connection, row, event_id,
+            f"Message delivery {row['delivery_id']} {row['state']}: {error.get('message', '')}",
+            *MessageProvenance("platform", ("Orchestra",), "undelivered").to_storage(),
         )
         return
     if row["origin"] != "agent":
         if not initial and source_principal == BACKGROUND_FAILURE_PRINCIPAL:
             # No recursive wake or ambiguous resubmission. Keep the parent able
             # to inspect the failed notice even if dispatch cleared its chat log.
-            connection.execute(
-                """INSERT INTO logs (session_id, ts, type, content, event_id, origin, origin_detail)
-                   SELECT id, ?, 'warning', ?, ?, ?, ? FROM sessions
-                   WHERE id=? AND scope=? AND NOT EXISTS (SELECT 1 FROM logs WHERE event_id=?)""",
-                (row["updated_at"], f"Background failure notice {row['delivery_id']} {row['state']}",
-                 row["delivery_id"], row["origin"], row["origin_detail"], row["target_session_id"],
-                 row["target_scope"], row["delivery_id"]),
+            _insert_failure_warning(
+                connection, row, row["delivery_id"],
+                f"Background failure notice {row['delivery_id']} {row['state']}",
+                row["origin"], row["origin_detail"], require_scope=True,
             )
         elif not initial and _is_cron_delivery(row):
             error = json.loads(row["error_json"] or "{}")
             event_id = f"cron-delivery-failed:{row['delivery_id']}:{row['updated_at']}"
             # A terminal cron error must be visible without starting another
             # agent just to acknowledge it. Keep the warning in the same commit.
-            connection.execute(
-                """INSERT INTO logs (session_id, ts, type, content, event_id, origin, origin_detail)
-                   SELECT ?, ?, 'warning', ?, ?, ?, ?
-                   WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)
-                     AND NOT EXISTS (SELECT 1 FROM logs WHERE event_id=?)""",
-                (row["target_session_id"], row["updated_at"],
-                 f"Cron delivery {row['delivery_id']} {row['state']}: "
-                 f"{error.get('code', '')}: {error.get('message', '')}",
-                 event_id, row["origin"], row["origin_detail"], row["target_session_id"], event_id),
+            _insert_failure_warning(
+                connection, row, event_id,
+                f"Cron delivery {row['delivery_id']} {row['state']}: "
+                f"{error.get('code', '')}: {error.get('message', '')}",
+                row["origin"], row["origin_detail"],
             )
         return
     if initial:
@@ -1612,11 +1619,8 @@ async def notify_message_delivery_failure(delivery_id: str, manager=None) -> Non
         details = json.loads(latest["error_json"])
         event_id = details.get("_notice_event_id") or f"message-delivery-failed:{delivery_id}"
         with db._conn() as connection:
-            already_logged = connection.execute(
-                "SELECT 1 FROM logs WHERE session_id=? AND event_id=? LIMIT 1",
-                (latest["source_session_id"], event_id),
-            ).fetchone()
-        if already_logged:
+            already_logged = db.log_id_for_event(connection, latest["source_session_id"], event_id)
+        if already_logged is not None:
             with db._conn() as connection:
                 connection.execute(
                     "UPDATE message_delivery_failure_notices SET delivered_at=? "

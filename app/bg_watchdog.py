@@ -58,7 +58,8 @@ def _snapshot():
 def _notice(c, sid, job_id, text, *, event_kind="bg-watch"):
     event = f"rt:{event_kind}:{job_id}" if job_id else ""
     if event and c.execute(
-        "SELECT 1 FROM logs WHERE session_id=? AND event_id=? AND event_id LIKE 'rt:%'", (sid, event),
+        "SELECT 1 FROM logs WHERE session_id=? AND event_id=? "
+        "AND event_id <> '' AND event_id LIKE 'rt:%'", (sid, event),
     ).fetchone():
         return
     db.add_log(sid, datetime.now(timezone.utc), "error", text, event, _connection=c)
@@ -144,8 +145,9 @@ def _resolve_claim(c, jid, sid, started):
     # Both session IDs are TEXT. Unary + keeps the identity check but lets
     # SQLite seek the event ID instead of walking the session's entire history.
     if not started and not receipt and not c.execute(
-        """SELECT 1 FROM logs WHERE +session_id=? AND event_id<>'' AND event_id=?
-           AND type='user_message'""", (sid, f"bgjob:v1:{jid}:completed"),
+        """SELECT 1 FROM logs WHERE +session_id=:sid AND event_id<>'' AND event_id=:event
+           AND event_id BETWEEN :event AND :event AND type='user_message'""",
+        {"sid": sid, "event": f"bgjob:v1:{jid}:completed"},
     ).fetchone():
         return
     text = f"Background job {jid} completed. Delivery is uncertain. The result was not sent again."

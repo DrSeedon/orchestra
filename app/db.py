@@ -809,10 +809,12 @@ def ensure_owner_activity_schema(path: Path | None = None) -> dict[str, int]:
                 ON owner_activity_events(tab_token, ts);
             """
         )
+        # Keep the filtered sessions on the outside of the join so SQLite
+        # seeks their logs instead of reading every worker's history.
         rows = connection.execute(
             """SELECT l.id, l.session_id, l.ts, length(l.content) AS content_length,
                       l.origin_detail, s.name, s.scope
-                 FROM logs l JOIN sessions s ON s.id=l.session_id
+                 FROM sessions s CROSS JOIN logs l ON l.session_id=s.id
                 WHERE l.type='user_message' AND l.origin='user'
                   AND s.is_orchestrator=1"""
         ).fetchall()
@@ -1496,6 +1498,20 @@ def archive_session(session_id: str, *, expected: dict | None = None,
                 )
 
 
+def log_id_for_event(connection: sqlite3.Connection, session_id: str, event_id: str) -> int | None:
+    """Find the latest matching log in this session. Blank IDs have no identity."""
+    if not event_id:
+        return None
+    # idx_logs_event_id requires the literal nonempty predicate. Unary + keeps
+    # the TEXT identity check but prevents a walk of idx_logs_session instead.
+    # BETWEEN supplies a bounded fallback when ANALYZE rejects equality.
+    return connection.execute(
+        """SELECT MAX(rowid) FROM logs WHERE +session_id=:sid AND event_id=:event
+             AND event_id <> '' AND event_id BETWEEN :event AND :event""",
+        {"sid": session_id, "event": event_id},
+    ).fetchone()[0]
+
+
 def add_log(
     session_id: str,
     ts: datetime,
@@ -1553,12 +1569,9 @@ def add_log(
                 ),
             )
             if is_runtime_event and cur.rowcount == 0:
-                existing = c.execute(
-                    "SELECT id FROM logs WHERE session_id = ? AND event_id = ?",
-                    (session_id, event_id),
-                ).fetchone()
+                existing = log_id_for_event(c, session_id, event_id)
                 if existing is not None:
-                    return int(existing["id"])
+                    return existing
             if cur.rowcount == 1 and type == "user_message" and provenance is not None and provenance.origin == "user":
                 _record_owner_message_activity(
                     c, int(cur.lastrowid), session_id, ts, len(content or ""), provenance,
@@ -2440,10 +2453,8 @@ def _log_search_candidates(c, scope, agent, date_from, date_to, kind_list):
 
     clauses = []
     params: list[object] = []
-    # A single day retains V-1078's ordered day-index lookup: a session can have
-    # a large old history but very few rows on that day.
     single_day = bool(date_from) and date_from == date_to
-    exact_session = scope is not None and bool(agent) and not single_day
+    exact_session = scope is not None and bool(agent)
     if exact_session:
         # UNIQUE(name, scope) identifies at most one session. Resolve it once,
         # rather than walking other projects' logs before applying visibility.
@@ -2455,10 +2466,10 @@ def _log_search_candidates(c, scope, agent, date_from, date_to, kind_list):
     if agent and not exact_session:
         clauses.append("s.name = ?")
         params.append(agent)
-    # Unary + leaves date()'s TEXT/NULL value unchanged but disqualifies the global
-    # day index here: even ANALYZE must not turn a single-session lookup into a
-    # walk of every project's logs for that day. idx_logs_session supplies id order.
-    day = "+date(l.ts)" if exact_session else "date(l.ts)"
+    # Keep both indexes eligible for one day. ANALYZE may find that the day
+    # covers the entire table, or that it's a tiny slice of a long session.
+    # For ranges, unary + keeps the session index's descending ID order.
+    day = "+date(l.ts)" if exact_session and not single_day else "date(l.ts)"
     if single_day:
         # Equality on the expression index also supplies descending rowid order.
         # Two range predicates make SQLite sort even for a single UTC day.
@@ -4744,12 +4755,9 @@ def _insert_runtime_log_in_tx(
         ),
     )
     if cur.rowcount == 0 and event_id:
-        existing = connection.execute(
-            "SELECT id FROM logs WHERE session_id = ? AND event_id = ?",
-            (session_id, event_id),
-        ).fetchone()
+        existing = log_id_for_event(connection, session_id, event_id)
         if existing is not None:
-            return int(existing["id"])
+            return existing
     if cur.rowcount == 1 and log_type == "user_message" and provenance is not None and provenance.origin == "user":
         _record_owner_message_activity(
             connection, int(cur.lastrowid), session_id, ts_dt, len(content or ""), provenance,
@@ -4878,12 +4886,7 @@ def commit_runtime_event_receipt(
                 existing_log_id = None
                 if isinstance(log_kwargs, dict) and log_kwargs.get("session_id"):
                     lookup_eid = str(log_kwargs.get("event_id") or existing["event_id"])
-                    row = c.execute(
-                        "SELECT id FROM logs WHERE session_id = ? AND event_id = ?",
-                        (str(log_kwargs["session_id"]), lookup_eid),
-                    ).fetchone()
-                    if row is not None:
-                        existing_log_id = int(row["id"])
+                    existing_log_id = log_id_for_event(c, str(log_kwargs["session_id"]), lookup_eid)
                 return {
                     "status": "duplicate",
                     "seq": seq,

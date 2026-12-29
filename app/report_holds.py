@@ -136,10 +136,7 @@ async def recover(manager=None) -> None:
                 notice = connection.execute(
                     "SELECT * FROM report_hold_notices WHERE report_key=?", (key,),
                 ).fetchone()
-                logged = connection.execute(
-                    "SELECT 1 FROM logs WHERE session_id=? AND event_id=?",
-                    (worker["id"], f"report-held:{key}"),
-                ).fetchone()
+                logged = db.log_id_for_event(connection, worker["id"], f"report-held:{key}")
             text = (
                 f"Report held by quota gate: {worker['name']} → {parent['name']}; "
                 f"{key}. {report['reason']} {HINT}"
@@ -147,7 +144,7 @@ async def recover(manager=None) -> None:
             provenance = MessageProvenance(
                 origin="platform", senders=("Orchestra",), subtype="report_quota_hold", ref=key,
             )
-            if not logged:
+            if logged is None:
                 db.add_log(worker["id"], datetime.now(timezone.utc), "status", text,
                            event_id=f"report-held:{key}", provenance=provenance)
             if notice["notified_at"]:
@@ -157,11 +154,8 @@ async def recover(manager=None) -> None:
                 continue
             event_id = f"report-hold-notice:{key}"
             with db._conn() as connection:
-                accepted = connection.execute(
-                    "SELECT 1 FROM logs WHERE session_id=? AND event_id=?",
-                    (upstream["id"], event_id),
-                ).fetchone()
-            if not accepted:
+                accepted = db.log_id_for_event(connection, upstream["id"], event_id)
+            if accepted is None:
                 async def send_notice():
                     loaded = await manager.ensure_loaded_by_id(upstream["id"])
                     if loaded is None:

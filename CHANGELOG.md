@@ -10,6 +10,7 @@
 
 - **Fixed** Dashboard `send_files` cards show Open and Download immediately and keep them available when a delivery receipt is missing or reports an error.
 - **Fixed** Antigravity retries rejected live steers before any provider activity and logs sanitized ACP rejection details.
+- **Fixed** Delivery failures and retries use indexed event lookups so large chat histories no longer block database writes during duplicate checks.
 
 - **Added** Project Pulse records 48 hours of shadow decisions for stalled work, reviewed feeds and approved tasks without starting model turns.
 

@@ -1526,11 +1526,8 @@ async def notify_file_delivery_failure(event_id: str, manager=None) -> None:
             return
         notice_event_id = f"file-delivery-failed:{event_id}"
         with db._conn() as connection:
-            already_logged = connection.execute(
-                "SELECT 1 FROM logs WHERE session_id=? AND event_id=? LIMIT 1",
-                (latest["source_session_id"], notice_event_id),
-            ).fetchone()
-        if already_logged:
+            already_logged = db.log_id_for_event(connection, latest["source_session_id"], notice_event_id)
+        if already_logged is not None:
             with db._conn() as connection:
                 connection.execute(
                     "UPDATE tg_file_delivery_failure_notices SET delivered_at=? "
