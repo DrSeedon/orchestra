@@ -530,7 +530,7 @@ function _captureChatReadFrontier(options = {}) {
         if (options.forceWhenHiding) _leaveTgReadView();
         else _updateTgReadAck();
     }
-    if (scrollAfterLoad || _pendingChatRestore || _chatLogView()?.unreadGap) return;
+    if (scrollAfterLoad || _pendingChatRestore) return;
     if ($('#chat')?.dataset?.offlineSnapshot === '1' || $('#chat')?.inert) return;
     const forceWhenHiding = Boolean(options && options.forceWhenHiding);
     if (!_chatIsDocumentVisible() && !(forceWhenHiding && _chatDocumentWasVisible)) return;
@@ -542,7 +542,12 @@ function _captureChatReadFrontier(options = {}) {
     const bottomGap = chat.scrollHeight - chat.scrollTop - chat.clientHeight;
     if (_atBottomCache !== null) _atBottomCache = bottomGap < _CHAT_BOTTOM_GAP;
     const trulyAtBottom = bottomGap <= 4;
+    const meta = _chatLogView();
+    const activeOrch = typeof orchData !== 'undefined' && Array.isArray(orchData)
+        ? orchData.find(o => o.scope === currentScope && o.name === selectedAgent)
+        : null;
     let lastVisibleId = null;
+    let endedReplyId = null;
     let lastStampedId = null;
     const firstDeferred = chat._deferredTail?.firstId ?? Infinity;
     for (const node of chat.children) {
@@ -552,22 +557,25 @@ function _captureChatReadFrontier(options = {}) {
         const rect = node.getBoundingClientRect();
         if (rect.height <= 0 || rect.width <= 0) continue;
         lastStampedId = Math.max(lastStampedId || 0, id);
+        if (rect.bottom <= bounds.bottom + 2 && _isAssistantChatNode(node)) endedReplyId = Math.max(endedReplyId || 0, id);
         if (rect.top < bounds.bottom - 1 && rect.bottom > bounds.top + 1) {
             lastVisibleId = Math.max(lastVisibleId || 0, id);
         }
     }
+    // Trailing service rows or an unloaded gap can keep the reader off the confirmed end.
+    // The newest reply is still read once its own end has been on screen.
+    if (activeOrch && !chat._deferredTail && _chatSnapshotReady) {
+        _recordReplySeen(activeOrch, trulyAtBottom ? _coveredReplyLogId(activeOrch, endedReplyId) : endedReplyId);
+    }
+    if (meta?.unreadGap) return;
     if (trulyAtBottom && lastStampedId) {
         lastVisibleId = Math.max(lastVisibleId || 0, lastStampedId);
     }
-    const meta = _chatLogView();
     if (trulyAtBottom && !chat._deferredTail && meta?.unreadAfter && _chatSnapshotReady) {
         lastVisibleId = Math.max(lastVisibleId || 0, meta.lastId);
     }
     if (lastVisibleId) _saveChatReadReceipt(key, lastVisibleId);
     if (trulyAtBottom && !chat._deferredTail && currentScope && selectedAgent) {
-        const activeOrch = typeof orchData !== 'undefined' && Array.isArray(orchData)
-            ? orchData.find(o => o.scope === currentScope && o.name === selectedAgent)
-            : null;
         if (activeOrch && typeof _recordScopeSeen === 'function') {
             const seenLogId = Math.max(
                 lastVisibleId || 0,
@@ -578,7 +586,7 @@ function _captureChatReadFrontier(options = {}) {
                 currentScope,
                 activeOrch,
                 seenLogId > 0 ? seenLogId : null,
-                _maxVisibleAssistantLogIdInChat(chat),
+                _coveredReplyLogId(activeOrch, _maxVisibleAssistantLogIdInChat(chat)),
             );
             if (!_hasExplicitVisibleWatermark(activeOrch)
                 && (!meta?.unreadAfter || (_chatSnapshotReady && (activeOrch.last_log_id || 0) <= meta.lastId))) {
@@ -2241,7 +2249,7 @@ function connectSSE(fromHistoryLoad) {
                 const isVisibleReply = typeof _isVisibleReplyLogRow === 'function' && _isVisibleReplyLogRow(l);
                 const activeOrch = orchData.find(o => o.scope === currentScope && o.name === selectedAgent);
                 if (activeOrch && (_chatFollow && _chatIsDocumentVisible() && _chatAtBottom())) {
-                    _recordScopeSeen(currentScope, activeOrch, l.id, isVisibleReply ? l.id : null);
+                    _recordScopeSeen(currentScope, activeOrch, l.id, _coveredReplyLogId(activeOrch, isVisibleReply ? l.id : null));
                 } else if (activeOrch && !isVisibleReply && l.id >= chatLogs[selectedAgent].lastId) {
                     _recordScopeSeen(currentScope, activeOrch, l.id, null);
                 }
@@ -4891,21 +4899,31 @@ function _maxAssistantLogIdFromRows(rows) {
     return maxId;
 }
 
+function _isAssistantChatNode(node) {
+    const timelineType = node.dataset?.chatTimelineType || '';
+    return timelineType === 'text'
+        || timelineType === 'assistant'
+        || timelineType === 'error'
+        || (node.classList?.contains('chat-bot') && !node.dataset?.from);
+}
+
 function _maxVisibleAssistantLogIdInChat(chat = $('#chat')) {
     if (!chat) return null;
     let maxId = null;
     for (const node of chat.children) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        const timelineType = node.dataset?.chatTimelineType || '';
-        const isAssistantNode = timelineType === 'text'
-            || timelineType === 'assistant'
-            || timelineType === 'error'
-            || (node.classList?.contains('chat-bot') && !node.dataset?.from);
-        if (!isAssistantNode) continue;
+        if (!_isAssistantChatNode(node)) continue;
         const id = _chatNodeLogId(node);
         if (id && id > 0) maxId = maxId === null ? id : Math.max(maxId, id);
     }
     return maxId;
+}
+
+// The server can report a reply that has no bubble: folded into a service group, trimmed or
+// older than the loaded tail. At the end of a confirmed window, its cursor covers those too.
+function _coveredReplyLogId(orch, renderedId) {
+    const latest = orch?.last_assistant_log_id;
+    return latest > 0 && latest <= (_chatLogView()?.lastId || 0) ? Math.max(latest, renderedId || 0) : renderedId;
 }
 
 function _hasExplicitVisibleWatermark(orch) {
@@ -5043,7 +5061,29 @@ function _recordScopeSeen(scope, orch = null, lastLogId = null, lastAssistantLog
     }
 }
 
+// Advances only the tab badge. The divider and the Telegram ack keep their own frontier.
+function _recordReplySeen(orch, replyId) {
+    if (!_hasExplicitVisibleWatermark(orch) || !(replyId > 0) || replyId < (orch.last_assistant_log_id || 0)
+        || !_chatSessionId || orch.id !== _chatSessionId || !_chatIsDocumentVisible()) return;
+    const seenMap = _loadSeenActivity();
+    const prev = seenMap[orch.scope];
+    if (replyId > (_seenReplyLogId(prev) || 0)) {
+        seenMap[orch.scope] = {...(prev || _buildSeenEntry(null)), lastAssistantLogId: replyId, seenAt: Date.now()};
+        _saveSeenActivity(seenMap);
+    }
+    _clearCurrentScopeUnread(orch.scope);
+}
+
 const _unreadTabs = new Set(_loadUnreadScopes());
+
+// Every window rewrites the whole badge list. Adopt changes from the others, or a stale copy
+// here would bring back a badge that was already read there.
+if (typeof window !== 'undefined') window.addEventListener?.('storage', event => {
+    if (event.key !== _UNREAD_SCOPES_KEY && event.key !== null) return;
+    _unreadTabs.clear();
+    for (const scope of _loadUnreadScopes()) _unreadTabs.add(scope);
+    updateOrchTabDots();
+});
 
 function _clearCurrentScopeUnread(scope) {
     if (scope !== currentScope || !_unreadTabs.has(currentScope)) return;
@@ -5079,6 +5119,9 @@ function _markUnreadTurns(previous, current) {
         const old = previous.find(o => o.name === fresh.name && o.scope === fresh.scope);
         const remote = fresh.tg_read_log_id;
         const latest = fresh.last_assistant_log_id;
+        // A saved badge must not survive a reload once its reply has been read.
+        if (!old && latest > 0 && _seenReplyLogId(seenMap?.[fresh.scope]) >= latest
+            && _unreadTabs.delete(fresh.scope)) unreadDirty = true;
         if (seenMap && fresh.id && fresh.scope && Number.isSafeInteger(remote) && remote > 0
             && Number.isSafeInteger(latest) && latest > 0) {
             // Suppress echoes even on an already-seen tab or a partial advance.
@@ -5202,6 +5245,8 @@ function _markUnreadTurns(previous, current) {
                 _unreadTabs.add(fresh.scope);
                 unreadDirty = true;
             }
+            // The list can overtake the open chat. Recheck what is already on screen.
+            if (fresh.scope === currentScope) _scheduleChatReadCapture();
         }
     }
     if (unreadDirty && typeof _saveUnreadScopes === 'function') _saveUnreadScopes();
@@ -5890,7 +5935,7 @@ function _renderHistory(agent, rows, options = {}) {
                 currentScope,
                 activeOrch,
                 Number.isFinite(meta.lastId) && meta.lastId > 0 ? meta.lastId : null,
-                maxAssistantId,
+                _coveredReplyLogId(activeOrch, maxAssistantId),
             );
         }
     }
@@ -7317,7 +7362,7 @@ async function _loadChatFor(name, scope, options) {
             const lastLogId = Number.isFinite(chatLogs[name]?.lastId) && chatLogs[name].lastId > 0
                 ? chatLogs[name].lastId
                 : null;
-            _recordScopeSeen(scope, orch, lastLogId, maxAssistantId);
+            _recordScopeSeen(scope, orch, lastLogId, _coveredReplyLogId(orch, maxAssistantId));
         }
         if (orch && !fetchMeta?.unreadAfter && !_hasExplicitVisibleWatermark(orch)) {
             _clearCurrentScopeUnread(scope);
@@ -7386,7 +7431,7 @@ async function onOrchestratorChange(event, agent = null) {
         if (leavingOrch) {
             const lastId = Number(chatLogs[selectedAgent]?.lastId) || null;
             const maxAssistantId = _maxVisibleAssistantLogIdInChat($('#chat'));
-            _recordScopeSeen(currentScope, leavingOrch, lastId, maxAssistantId);
+            _recordScopeSeen(currentScope, leavingOrch, lastId, _coveredReplyLogId(leavingOrch, maxAssistantId));
         }
     }
     if (typeof Connection?.beginSwitch === 'function') Connection.beginSwitch(2000);

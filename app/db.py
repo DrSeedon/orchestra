@@ -1368,7 +1368,10 @@ def get_last_turn_map(session_ids: list[str] | None = None) -> dict[str, str]:
 
 
 def get_last_assistant_log_map(session_ids: list[str] | None = None) -> dict[str, int]:
-    """{session_id: max logs.id of type='text'} for unread orchestrator detection.
+    """{session_id: max logs.id of non-blank type='text'} for unread orchestrator detection.
+
+    Some runtimes close a silent turn with a whitespace-only text row. There is nothing to
+    read in it, so it must not mark a viewed chat as unread.
 
     Uses per-session ``ORDER BY id DESC LIMIT 1`` over ``idx_logs_session(session_id, id DESC)``
     so SQLite stops at the latest assistant reply instead of scanning every historical
@@ -1390,6 +1393,7 @@ def get_last_assistant_log_map(session_ids: list[str] | None = None) -> dict[str
         for sid in ids:
             row = c.execute(
                 "SELECT id FROM logs WHERE session_id = ? AND type = 'text' "
+                "AND TRIM(content, char(9, 10, 11, 12, 13, 32, 160)) <> '' "
                 "ORDER BY id DESC LIMIT 1",
                 (sid,),
             ).fetchone()
