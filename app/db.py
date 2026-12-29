@@ -2190,7 +2190,20 @@ def get_logs(session_id: str, after_id: int = 0, limit: int = 5000, conn=None) -
             c.close()
 
 
-_REAL_GET_LOGS = get_logs
+def _tail_id(session_id: str, *, conn):
+    return get_last_log_id(session_id, conn=conn)
+
+
+# A page reader may also provide a cheap cursor without loading any rows.
+get_logs.tail_id = _tail_id
+
+
+def log_stream_cursor(reader, session_id: str, *, conn) -> int:
+    tail = getattr(reader, "tail_id", None)
+    if tail is not None:
+        return tail(session_id, conn=conn)
+    page = reader(session_id, after_id=0, conn=conn)
+    return page[-1]["id"] if page else 0
 
 
 def get_compact_segment(session_id: str, tool_cap: int = 4000) -> list[dict]:

@@ -18,6 +18,7 @@ import asyncio
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 
 from app import db
 from app.events import MessageProvenance
@@ -28,21 +29,32 @@ logger = logging.getLogger(__name__)
 #: A session that never came back (archived, killed, `session_id` cleared) would otherwise
 #: keep the row forever: retried at every reopening, never delivered, user never told.
 MAX_ATTEMPTS = 3
+# Normal Telegram input always starts with its server-generated time prefix.
+# These control records belong to the bot once it is ready, never to a session.
+MEDIA_FAILURE = "\x1eunresolved-telegram-media-v1:"
 #: `session.send` can wait for `_ensure_backend()`. Per-row exceptions already cannot eat the
 #: queue; a HANG could, and a regression that hangs instead of failing is the worse kind.
 DELIVERY_TIMEOUT_S = 120.0
 
 
 def enqueue(session_id: str, body: str, chat_id: int = 0, thread_id: int = 0) -> int:
+    return enqueue_many([(session_id, body, chat_id, thread_id)])[0]
+
+
+def enqueue_many(messages: list[tuple[str, str, int, int]]) -> list[int]:
+    """Commit a shutdown snapshot atomically so a retry cannot duplicate its prefix."""
+    ids = []
     with db._conn() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO restart_inbox (session_id, body, chat_id, thread_id, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (session_id, body, int(chat_id), int(thread_id), time.time()),
-        )
-        return int(cursor.lastrowid)
+        for session_id, body, chat_id, thread_id in messages:
+            cursor = connection.execute(
+                """
+                INSERT INTO restart_inbox (session_id, body, chat_id, thread_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (session_id, body, int(chat_id), int(thread_id), time.time()),
+            )
+            ids.append(int(cursor.lastrowid))
+    return ids
 
 
 def pending() -> list[dict]:
@@ -57,6 +69,23 @@ def pending() -> list[dict]:
             """
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def record_media_failure(row: dict, notice: str) -> bool:
+    """Persist the dashboard notice before a single, potentially ambiguous bot call."""
+    with db._conn() as connection:
+        claimed = connection.execute(
+            """UPDATE restart_inbox SET failed_at=? WHERE id=? AND body=?
+               AND failed_at IS NULL AND delivered_at IS NULL""",
+            (time.time(), row["id"], row["body"]),
+        )
+        if not claimed.rowcount:
+            return False
+        # A removed session still has an original Telegram topic to notify.
+        if connection.execute("SELECT 1 FROM sessions WHERE id=?", (row["session_id"],)).fetchone():
+            db.add_log(row["session_id"], datetime.now(timezone.utc), "system", notice,
+                       _connection=connection)
+        return True
 
 
 def mark_delivered(row_id: int) -> None:
@@ -156,6 +185,8 @@ async def deliver_pending(manager) -> int:
 
     delivered = 0
     for row in rows:
+        if row["body"].startswith(MEDIA_FAILURE):
+            continue
         try:
             live = getattr(manager, "sessions", {}).get(row["session_id"])
             if live is not None:

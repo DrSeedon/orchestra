@@ -353,10 +353,12 @@ def _start_log(dest, log_id, ack_id, attention_id, source):
         return _begin(c, dest, source or f"log:{log_id}", log_id, ack_id, attention_id, replay=True)
 
 
-def _failed(token):
+def _failed(token, state="failed"):
     with db._conn() as c:
-        c.execute("""UPDATE tg_read_deliveries SET attempt_state='failed'
-                     WHERE id=? AND generation=? AND complete=0 AND attempt_state='open'""", token)
+        c.execute("""UPDATE tg_read_deliveries SET attempt_state=?
+                     WHERE id=? AND generation=? AND complete=0
+                       AND (attempt_state='open' OR (attempt_state='unsent' AND ?='failed'))""",
+                  (state, *token, state))
 
 
 def _registration_failed(dest, log_id):
@@ -476,6 +478,12 @@ class Delivery:
                 _uncertain_topics.add((db.DB_PATH, *self.dest[1:]))
                 if not self.source and not self.ack_id and self.log_id > 0:
                     await _write(_registration_failed, self.dest, self.log_id)
+
+    async def rejected(self, *, ambiguous=False):
+        """Only explicit refusals with no unknown parts are safe to replay."""
+        self.failed = True
+        if self.token:
+            await _write(_failed, self.token, "failed" if ambiguous else "unsent")
 
     async def part(self, result, kind, splits=()):
         if not self.token:

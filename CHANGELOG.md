@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Telegram preserves buffered messages and albums on graceful restart, reports unfinished attachments, and avoids duplicate sends after uncertain delivery.
+
 - **Fixed** Antigravity ACP recognizes refreshed MCP tools in suffixed directories so prompts recover after a preload timeout.
 - **Changed** Deepgram Nova-3 voice transcription now defaults to `language=ru` instead of `language=multi` to prevent wrong-script output on short Russian voice messages.
 

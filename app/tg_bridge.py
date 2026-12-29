@@ -11,7 +11,6 @@ import math
 import os
 import re
 import shlex
-import sqlite3
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone, timedelta
@@ -485,6 +484,7 @@ class _Phase(Enum):
 class _BufState:
     entries: list = field(default_factory=list)
     pending_media: int = 0
+    downloads: dict = field(default_factory=dict)
     phase: _Phase = _Phase.IDLE
     debounce_task: asyncio.Task | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -504,6 +504,7 @@ class _MediaToken:
 class _MediaGroupState:
     session: object
     items: list = field(default_factory=list)
+    downloading: dict = field(default_factory=dict)
     pending: int = 0
     seq: int = 0
     timer_task: asyncio.Task | None = None
@@ -512,6 +513,7 @@ class _MediaGroupState:
 
 _buffers: dict[str, _BufState] = {}
 _media_groups: dict[tuple[int, int | None, str], _MediaGroupState] = {}
+_single_downloads: dict[object, tuple[str, object]] = {}
 
 
 def _get_buf(sid: str) -> _BufState:
@@ -580,7 +582,7 @@ async def _flush_batch(sid: str, batch: list):
         await _flush_topic_batch(sid, list(entries), *source)
 
 
-async def _flush_topic_batch(sid: str, valid: list, chat_id, thread_id):
+def _batch_body(valid: list) -> str:
     if len(valid) == 1:
         combined = valid[0][1]
     else:
@@ -588,7 +590,11 @@ async def _flush_topic_batch(sid: str, valid: list, chat_id, thread_id):
             f"--- message {i+1}/{len(valid)} ---\n{content}"
             for i, (_, content) in enumerate(valid)
         )
-    combined = add_user_message_time_prefix(combined, channel="telegram")
+    return add_user_message_time_prefix(combined, channel="telegram")
+
+
+async def _flush_topic_batch(sid: str, valid: list, chat_id, thread_id):
+    combined = _batch_body(valid)
     from app.owner_activity import note_owner_activity
 
     note_owner_activity("telegram_message")
@@ -757,7 +763,7 @@ async def _report_undelivered_to_user(sid: str, valid: list, error: Exception) -
 
 
 def _sender_tag(msg: types.Message) -> str:
-    if not msg.from_user:
+    if not getattr(msg, "from_user", None):
         return ""
     name = msg.from_user.first_name or ""
     if msg.from_user.last_name:
@@ -765,12 +771,12 @@ def _sender_tag(msg: types.Message) -> str:
     return f"[from TG: {name}] " if name else ""
 
 
-async def _send_to_agent(msg: types.Message, session, content: str):
+async def _send_to_agent(msg: types.Message, session, content: str, *, album=()):
     content = f"{_sender_tag(msg)}{content}"
     sid = session.id
     buf = _get_buf(sid)
     async with buf.lock:
-        buf.entries.append((msg, content, None))
+        buf.entries.append((msg, content, album or None))
         await _arm_debounce(sid, buf)
 
 
@@ -816,8 +822,12 @@ async def _flush_media_group(
     if not group.items:
         return
 
-    ordered = sorted(group.items, key=lambda item: (item[0], item[1]))
-    first_msg = ordered[0][2]
+    messages, content = _album_content(group.items)
+    await _send_to_agent(messages[0], group.session, content, album=messages)
+
+
+def _album_content(items):
+    ordered = sorted(items, key=lambda item: (item[0], item[1]))
     forward_prefixes = list(dict.fromkeys(item[5] for item in ordered if item[5]))
     tags = [item[3] for item in ordered]
     captions = [item[4] for item in ordered if item[4]]
@@ -826,7 +836,7 @@ async def _flush_media_group(
     body = header + "\n".join(tags)
     if captions:
         body += "\n" + "\n".join(captions)
-    await _send_to_agent(first_msg, group.session, f"{prefix}{body}")
+    return tuple(item[2] for item in ordered), f"{prefix}{body}"
 
 
 async def _handle_coalesced_media(
@@ -838,7 +848,14 @@ async def _handle_coalesced_media(
     """Deliver single media immediately (0 added delay) or coalesce album items by media_group_id."""
     media_group_id = getattr(msg, "media_group_id", None)
     if not media_group_id:
-        path = await download_coro()
+        key = object()
+        _single_downloads[key] = (session.id, msg)
+        try:
+            path = await download_coro()
+        finally:
+            live = _single_downloads.pop(key, None)
+        if live is None:  # Shutdown already parked this download.
+            return
         tag = format_tag(path)
         caption = f"\n{msg.caption}" if getattr(msg, "caption", None) else ""
         await _send_to_agent(msg, session, f"{_forward_meta(msg)}{tag}{caption}")
@@ -855,6 +872,7 @@ async def _handle_coalesced_media(
         _media_groups[key] = group
     seq = group.seq
     group.seq += 1
+    group.downloading[seq] = msg
     group.pending += 1
     group.ready_event.clear()
     _arm_media_group_timer(key, group)
@@ -866,6 +884,7 @@ async def _handle_coalesced_media(
         msg_id = int(getattr(msg, "message_id", 0) or 0)
         group.items.append((msg_id, seq, msg, tag, caption, fwd))
     finally:
+        group.downloading.pop(seq, None)
         group.pending = max(0, group.pending - 1)
         if group.pending == 0:
             group.ready_event.set()
@@ -876,9 +895,9 @@ async def _register_media(msg: types.Message, session) -> _MediaToken:
     sid = session.id
     buf = _get_buf(sid)
     async with buf.lock:
-        reservation = object()
-        token = _MediaToken(sid, buf.epoch, reservation, msg)
-        buf.entries.append((msg, None, reservation))
+        token = _MediaToken(sid, buf.epoch, object(), msg)
+        buf.downloads[token.reservation] = token
+        buf.entries.append((msg, None, token.reservation))
         buf.pending_media += 1
         await _arm_debounce(sid, buf)
     return token
@@ -897,6 +916,7 @@ async def _resolve_media(token: _MediaToken, content: str):
         if token.consumed:
             return
         token.consumed = True
+        buf.downloads.pop(token.reservation, None)
         idx = None
         if buf.epoch is token.epoch:
             idx = next(
@@ -1761,6 +1781,7 @@ async def _tg_send_md_document(
     caption: str | None = None,
     thread_id: int | None = None,
     important: bool = True,
+    retry_ambiguous: bool | None = None,
 ):
     from aiogram.types import BufferedInputFile
 
@@ -1780,15 +1801,33 @@ async def _tg_send_md_document(
         _send,
         important=important,
         label="send_document",
+        retry_ambiguous=retry_ambiguous,
         best_effort=not important,
         optional_kind="file" if not important else None,
     )
 
 
+_TG_UNKNOWN = object()
+
+
+@dataclass
+class _StreamDelivery(reads.Delivery):
+    """Remember confirmed and unknown primary parts across admission backpressure."""
+    part_numbers: Counter = field(default_factory=Counter)
+    outcomes: dict = field(default_factory=dict)
+
+
 async def _primary_send(delivery, kind, send, *args, **kwargs):
-    if not delivery or not delivery.dest:
+    mandatory = isinstance(delivery, _StreamDelivery) and kwargs.get("important")
+    if not mandatory and (not delivery or not delivery.dest):
         return await send(*args, **kwargs)
     await delivery.begin()
+    if mandatory:
+        part_key = (kind, delivery.part_numbers[kind])
+        delivery.part_numbers[kind] += 1
+        if part_key in delivery.outcomes:
+            return delivery.outcomes[part_key]
+        kwargs["retry_ambiguous"] = False
     splits = []
     if send is _tg_send_safe:
         # Capture actual split successes, including earlier attempts. SQLite
@@ -1803,10 +1842,32 @@ async def _primary_send(delivery, kind, send, *args, **kwargs):
         # an interrupted attempt, distinct from an invalid transport receipt.
         delivery.cancel(splits)
         raise
-    except BaseException:
-        delivery.failed = True
-        await delivery.part(None, kind, splits)
+    except _TgDeliveryOverloaded:
+        # Admission failed before transport. The stream retains this row.
+        if not mandatory:
+            delivery.failed = True
+            await delivery.part(None, kind, splits)
         raise
+    except Exception as error:
+        if not mandatory:
+            delivery.failed = True
+            await delivery.part(None, kind, splits)
+            raise
+        logger.warning("TG primary send failed for row %s: %s", delivery.log_id, err_text(error))
+        sent = (_TG_UNKNOWN if isinstance(error, (TimeoutError, TelegramNetworkError, TelegramServerError))
+                else None)
+    if mandatory and (sent is _TG_UNKNOWN or sent is None):
+        ambiguous = sent is _TG_UNKNOWN or bool(splits) or bool(kwargs.get("isolated_preview"))
+        logger.warning("TG primary row %s %s", delivery.log_id,
+                       "has uncertain delivery" if ambiguous else "was rejected")
+        await delivery.rejected(ambiguous=ambiguous)
+        if ambiguous:
+            delivery.outcomes[part_key] = None
+        for part in splits:
+            await delivery.part(part, "split")
+        return None
+    if mandatory:
+        delivery.outcomes[part_key] = sent
     await delivery.part(sent, kind, splits)
     return sent
 
@@ -2259,6 +2320,9 @@ async def _tg_run_attempts(
 ):
     loop = state.loop
     attempts = _TG_IMPORTANT_ATTEMPTS if important else 1
+    # Only the reliable stream opts into explicit unknown results. Marker
+    # sends use their own image lane and retain their existing None contract.
+    unknown = _TG_UNKNOWN if important and retry_ambiguous is False and traffic_class == "reliable" else None
     retry_ambiguous = important if retry_ambiguous is None else retry_ambiguous
     for attempt in range(1, attempts + 1):
         reserved = await _tg_reserve_rate_slot(
@@ -2312,7 +2376,7 @@ async def _tg_run_attempts(
                         getattr(state, f"{traffic_class}_lost") + 1,
                     )
                 logger.warning(f"TG {label} {traffic_class} timeout")
-            return None
+            return unknown
         except TelegramRetryAfter as e:
             # max(): concurrent 429s must never shorten an already longer barrier —
             # a smaller retry_after arriving second would let us knock early and re-ban
@@ -2360,7 +2424,7 @@ async def _tg_run_attempts(
                         getattr(state, f"{traffic_class}_lost") + 1,
                     )
                 logger.warning(f"TG {label} failed: {type(e).__name__}: {e}")
-            return None
+            return unknown
         except Exception as e:
             if important:
                 if count_lost:
@@ -2888,7 +2952,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
                          entities=None, important: bool = False,
                          telemetry_key=None, best_effort: bool = False,
                          batch_bucket=None, disable_link_preview: bool = False,
-                         on_split=None, *, wait_result: bool = True):
+                         on_split=None, *, wait_result: bool = True, retry_ambiguous=None):
     # Тулы копятся в bucket и уезжают ОДНИМ сообщением: TG даёт 20 сообщений
     # на 60 с в группу, поэтому «каждый тул = своё сообщение» физически
     # недостижимо — без батча пачка вызовов теряется на rate-лимите, а при
@@ -2896,7 +2960,11 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
     if batch_bucket is not None and text:
         batch_bucket.append(text)
 
+    # A flood rejection may retry the same call after a successful split.
+    confirmed_chunks = 0
+
     async def _send(coalesced_count: int = 1):
+        nonlocal confirmed_chunks
         payload = text
         taken_batch = []
         if batch_bucket is not None:
@@ -2932,7 +3000,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
             send_entities = None
         try:
             sent = None
-            for chunk in chunks:
+            for chunk in chunks[confirmed_chunks:]:
                 sent = await bot.send_message(
                     chat_id, chunk, message_thread_id=thread_id,
                     parse_mode=None, entities=send_entities,
@@ -2940,9 +3008,9 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
                                           if disable_link_preview else None),
                 )
                 if on_split and len(chunks) > 1:
-                    # Include earlier successful pieces even if this attempt
-                    # later fails and the dispatcher retries the whole payload.
                     on_split(sent)
+                    if retry_ambiguous is False and getattr(sent, "message_id", None):
+                        confirmed_chunks += 1
             return sent
         except TelegramBadRequest:
             if not send_entities:
@@ -2960,6 +3028,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
         _send,
         important=important,
         label="send_message",
+        retry_ambiguous=retry_ambiguous,
         telemetry_key=(
             telemetry_key
             if telemetry_key is not None
@@ -3034,6 +3103,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
         _send_plain,
         important=important,
         label="send_message_plain",
+        retry_ambiguous=retry_ambiguous,
         best_effort=best_effort,
         optional_kind="mirror" if best_effort else None,
     )
@@ -3320,7 +3390,7 @@ async def _tg_send_file_safe(
     chat_id: int, path: str, caption: str | None, thread_id: int | None,
     *, is_photo: bool, important: bool, placeholder_text: str | None = None,
     isolated_preview: bool = False, is_video: bool = False, is_voice: bool = False,
-    preview_delivery=None,
+    preview_delivery=None, retry_ambiguous=None,
 ):
     if is_photo and not _fits_photo_limits(path):
         logger.info("TG image sent as document because it exceeds photo limits: %s", path)
@@ -3368,6 +3438,7 @@ async def _tg_send_file_safe(
         _send,
         important=important,
         label=label,
+        retry_ambiguous=retry_ambiguous,
         best_effort=not important,
         optional_kind=("image" if is_photo else "file") if not important else None,
     )
@@ -4671,13 +4742,7 @@ async def stream_logs(orch_name: str, thread_id: int):
     from app import db as _db
     # Dedicated connection per stream loop — avoids sharing state with the request threads
     _poll_conn = _db._conn()
-    # On the live SQLite DB, fetch only MAX(id) via idx_logs_session (~0.03ms, 0 rows
-    # loaded) instead of scanning up to 5,000 full rows per active TG topic on startup.
-    if get_logs is _db._REAL_GET_LOGS and isinstance(_poll_conn, sqlite3.Connection):
-        last_id = _db.get_last_log_id(session_id, conn=_poll_conn)
-    else:
-        logs = get_logs(session_id, after_id=0, conn=_poll_conn)
-        last_id = logs[-1]["id"] if logs else 0
+    last_id = _db.log_stream_cursor(get_logs, session_id, conn=_poll_conn)
 
     def read_destination():
         if reads.primary_topic(orch_name) == (config.get("group_id"), thread_id):
@@ -4697,6 +4762,7 @@ async def stream_logs(orch_name: str, thread_id: int):
     _pending_turn_end_mention = False
     _idle_ticks = 0
     current_log_previous_id = last_id
+    delivery = None
     stream_task = asyncio.current_task()
 
     try:
@@ -4726,7 +4792,10 @@ async def stream_logs(orch_name: str, thread_id: int):
                     if dest:
                         _active_read_streams.add(stream_task)
                     turn.read_dest = dest
-                    delivery = reads.Delivery(dest, last_id)
+                    if delivery is None or delivery.log_id != last_id or delivery.dest != dest:
+                        delivery = _StreamDelivery(dest, last_id)
+                    else:
+                        delivery.part_numbers.clear()
                     is_anchor = False
                     primary_chat, mirror_name = config["group_id"], orch_name
                     if t in ("text", "tool"):
@@ -5052,7 +5121,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                         for chunk_no, (converted, aio_ents) in enumerate(
                             _formatted_chunks(text, log_id=last_id)
                         ):
-                            await _primary_send(delivery, "anchor", _tg_send_safe,
+                            sent = await _primary_send(delivery, "anchor", _tg_send_safe,
                                 config["group_id"], converted, thread_id,
                                 entities=aio_ents, important=True,
                                 telemetry_key=("stream", thread_id, log["id"], chunk_no),
@@ -5060,7 +5129,8 @@ async def stream_logs(orch_name: str, thread_id: int):
                             # Отмечаем СРАЗУ после доставки якоря, до зеркала: всё, что
                             # идёт следом по этой же строке, может упасть и откатить
                             # курсор — тогда строка переиграется с уже ушедшим якорем.
-                            _anchor_sent_for = log["id"]
+                            if reads._receipt(sent, (session_id, config["group_id"], thread_id)):
+                                _anchor_sent_for = log["id"]
                             turn = _TurnState()
                             await _mirror_send(
                                 orch_name, converted, entities=aio_ents,
@@ -5577,6 +5647,12 @@ async def route_project_channel_message(handler, event, data):
                 await tg_project_channels.handle_message(event, binding, bot, config)
                 break
         return None
+    update_id = getattr(data.get("event_update"), "update_id", None)
+    if update_id is not None:
+        # Keep transport metadata out of model_extra. Unknown Telegram types
+        # are identified and serialized from those public fields.
+        event = event.model_copy()
+        event._bridge_update_id = update_id
     return await handler(event, data)
 
 
@@ -6351,6 +6427,7 @@ async def start_bridge(manager):
     if uses_libuv():
         bot.session._connector_type = UvloopConnector
     _tasks.append(asyncio.create_task(_safe_polling()))
+    _tasks.append(asyncio.create_task(_report_pending_media()))
     _tasks.append(asyncio.create_task(_deferred_startup()))
     _tasks.append(asyncio.create_task(_live_limits_loop()))
     _tasks.append(asyncio.create_task(tg_project_channels.relay_loop(bot, config, _formatted_chunks)))
@@ -6415,6 +6492,85 @@ async def _safe_polling():
             await asyncio.sleep(5)
 
 
+async def _report_pending_media():
+    """The inbox drain starts before the bot. Send notices only once it is ready."""
+    from app import db, restart_inbox
+
+    if bot is None:
+        return
+    for row in await asyncio.to_thread(restart_inbox.pending):
+        if not row["body"].startswith(restart_inbox.MEDIA_FAILURE):
+            continue
+        try:
+            items = json.loads(row["body"].removeprefix(restart_inbox.MEDIA_FAILURE))
+            ids = ", ".join(str(item["message_id"]) for item in items)
+            notice = (f"⚠️ При перезапуске не удалось обработать вложения из сообщений {ids}. "
+                      "Агент их не получил. Пожалуйста, отправьте эти вложения ещё раз.")
+            if await db.run_write(restart_inbox.record_media_failure, row, notice):
+                result = await _tg_send_safe(row["chat_id"], notice, row["thread_id"] or None,
+                                             important=True, retry_ambiguous=False)
+                if result is None or result is _TG_UNKNOWN:
+                    logger.warning("TG media failure notice unconfirmed for inbox row %s", row["id"])
+        except Exception:
+            logger.exception("Could not report incomplete media for inbox row %s", row["id"])
+
+
+def _message_ids(msg):
+    return {
+        "message_id": getattr(msg, "message_id", None),
+        "update_id": getattr(msg, "_bridge_update_id", getattr(msg, "update_id", None)),
+        "media_group_id": getattr(msg, "media_group_id", None),
+    }
+
+
+def _park_inbound():
+    """Snapshot without yielding so a late download cannot also flush the same input."""
+    from app import restart_inbox
+
+    batches = {}
+    incomplete = {}
+
+    def add(sid, msg, content, album=()):
+        source = (sid, *_telegram_source(msg))
+        if content is None:
+            incomplete.setdefault(source, []).append(_message_ids(msg))
+            return
+        metadata = []
+        for item in album or (msg,):
+            ids = " ".join(f"{k}={v}" for k, v in _message_ids(item).items() if v is not None)
+            metadata.append(f"[Telegram {ids}]")
+        batches.setdefault(source, []).append((msg, " ".join(metadata) + "\n" + content))
+
+    for sid, buf in _buffers.items():
+        for msg, content, reservation in buf.entries:
+            if content is not None or reservation not in buf.downloads:
+                add(sid, msg, content, reservation if isinstance(reservation, tuple) else ())
+        for token in buf.downloads.values():
+            add(sid, token.msg, None)
+    for sid, msg in _single_downloads.values():
+        add(sid, msg, None)
+    for group in _media_groups.values():
+        for msg in group.downloading.values():
+            add(group.session.id, msg, None)
+        if group.items:
+            messages, content = _album_content(group.items)
+            add(group.session.id, messages[0], _sender_tag(messages[0]) + content, messages)
+    messages = []
+    for (sid, chat, thread), entries in batches.items():
+        entries.sort(key=lambda pair: getattr(pair[0], "message_id", 0) or 0)
+        messages.append((sid, _batch_body(entries), chat or 0, thread or 0))
+    for (sid, chat, thread), items in incomplete.items():
+        messages.append((sid, restart_inbox.MEDIA_FAILURE + json.dumps(items), chat or 0, thread or 0))
+    if messages:
+        restart_inbox.enqueue_many(messages)
+    for buf in _buffers.values():
+        for token in buf.downloads.values():
+            token.consumed = True
+    _buffers.clear()
+    _single_downloads.clear()
+    _media_groups.clear()
+
+
 async def stop_bridge():
     global bot, _manager, _live_limits_wake
     # unhook so a restarted bridge (or tests) never fire stale callbacks
@@ -6424,11 +6580,6 @@ async def stop_bridge():
     if _manager:
         _manager.tg_topics_remover = None
         _manager.tg_topic_updater = None
-    debounce_tasks = [
-        buf.debounce_task
-        for buf in list(_buffers.values())
-        if buf.debounce_task is not None
-    ]
     _mirror_stopping.update(config.get("mirrors", {}))
     # Give the current row a short chance to record its real result while
     # dispatchers are still running. Never start the next row during drain.
@@ -6445,7 +6596,8 @@ async def stop_bridge():
     owners.update(_topic_create_tasks.values())
     owners.update(_bridge_tasks.values())
     owners.update(_mirror_tasks.values())
-    owners.update(debounce_tasks)
+    owners.update(buf.debounce_task for buf in _buffers.values() if buf.debounce_task)
+    owners.update(group.timer_task for group in _media_groups.values() if group.timer_task)
     current = asyncio.current_task()
     for task in owners:
         if task is not current and not task.done():
@@ -6465,12 +6617,18 @@ async def stop_bridge():
     _mirror_tasks.clear()
     _mirror_outboxes.clear()
     _mirror_dropped.clear()
-    _buffers.clear()
-    await reads.drain_observers()
-    await _reset_tg_delivery_state()
+    # Include any timer armed while polling was being cancelled.
+    for timer in [b.debounce_task for b in _buffers.values()] + [g.timer_task for g in _media_groups.values()]:
+        if timer and not timer.done():
+            timer.cancel()
     try:
-        if bot:
-            await bot.session.close()
+        try:
+            _park_inbound()
+        finally:
+            await reads.drain_observers()
+            await _reset_tg_delivery_state()
+            if bot:
+                await bot.session.close()
     finally:
         # A handler racing past the unhook must see inactive state even if close fails.
         bot = None
