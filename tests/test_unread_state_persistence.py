@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize("scenario", [
     "reply_without_bubble",
     "reply_above_trailing_service_rows",
-    "unloaded_gap_keeps_reading_position",
+    "unloaded_gap_is_read_at_the_end",
     "list_overtakes_open_chat",
     "second_window_does_not_restore_badge",
     "saved_badge_for_read_reply_clears_on_reload",
@@ -120,6 +120,7 @@ function profile() {
                     session(id) { _chatSessionId = id; },
                     poll(rows) { _markUnreadTurns(orchData, rows); orchData = rows; },
                     capture: () => _captureChatReadFrontier(),
+                    reachEnd: () => _releaseUnreadGap($()),
                     unread: scope => _unreadTabs.has(scope),
                 };`, context);
             windows.push(listeners);
@@ -191,12 +192,16 @@ const scenarios = {
         page.capture();
         staysReadUntilNewReply(user, page, 12);
     },
-    unloaded_gap_keeps_reading_position() {
+    unloaded_gap_is_read_at_the_end() {
         const {user, page} = openUnread(5000, 5001, {unreadAfter: 10, unreadGap: true});
         page.layout([[4990, 'text', -100, 50], [5000, 'text', 50, 380], [5001, 'status', 380, 400]]);
         page.capture();
-        assert.equal(JSON.parse(user.data.get(RECEIPTS))[`${X}\0${X}`], 10, 'the divider must stay at the gap');
+        assert.equal(JSON.parse(user.data.get(RECEIPTS))[`${X}\0${X}`], 10, 'a passive open must keep the receipt');
         assert.equal(JSON.parse(user.data.get(SEEN))[X].lastLogId, 10);
+        page.reachEnd();
+        page.frame();
+        assert.equal(JSON.parse(user.data.get(RECEIPTS))[`${X}\0${X}`], 5001, 'the end of the chat must release the gap');
+        assert.equal(JSON.parse(user.data.get(SEEN))[X].lastLogId, 5001);
         staysReadUntilNewReply(user, page, 5000);
     },
     list_overtakes_open_chat() {

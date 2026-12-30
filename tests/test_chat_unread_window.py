@@ -170,10 +170,15 @@ def test_unread_window_opens_at_sparse_receipt_with_context_and_live_tail(reader
     receipt = 25 * 11 + 4
     page, requests, acks, _, _ = reader(data, receipt)
     _ready(page)
-    _assert_divider(page, 26 * 11)
-    assert page.evaluate("() => [..._renderedLogIds]") == [row["id"] for row in data[10:]]
+    if unread == 140:
+        _assert_divider(page, 26 * 11)
+    else:
+        expect(page.locator(DIVIDER)).to_be_in_viewport()
+        expect(page.locator(DIVIDER)).to_have_text("Unread messages (above loaded window)")
+    window = data[10:] if unread == 140 else data[-200:]
+    assert page.evaluate("() => [..._renderedLogIds]") == [row["id"] for row in window]
     assert _alpha_requests(requests)[0][:2] == (LAST_PAGE, 100)
-    assert len(_alpha_requests(requests)) == (2 if unread == 140 else 4)
+    assert len(_alpha_requests(requests)) == 2
     assert page.evaluate("eventSource.url").endswith(f"after_id={data[-1]['id']}")
     assert page.evaluate("() => [_unreadTabs.has(currentScope), _loadSeenActivity()[currentScope].lastLogId]") == [
         True, receipt,
@@ -203,14 +208,13 @@ def test_no_older_requests_for_unknown_read_or_covered_receipt(reader, receipt):
 @pytest.mark.browser
 @pytest.mark.parametrize("failure", [False, True])
 def test_partial_window_recovers_with_previous_100_without_false_ack(reader, failure):
-    data = _logs(2690 if not failure else 245, workload=True)
+    data = _logs(390 if not failure else 245, workload=True)
     receipt = 25 * 11
     page, requests, acks, _, controls = reader(data, receipt, older="fail" if failure else "ok")
     _ready(page)
     divider = page.locator(DIVIDER)
     expect(divider).to_have_attribute("data-older-than-window", "1")
-    assert page.evaluate("_renderedLogIds.size") == (100 if failure else 2500)
-    page.locator("#chat-jump-latest").click()
+    assert page.evaluate("_renderedLogIds.size") == (100 if failure else 200)
     # Check past the ACK dwell while the missing history is still unavailable.
     page.wait_for_timeout(2150)
     assert acks == []
@@ -229,9 +233,26 @@ def test_partial_window_recovers_with_previous_100_without_false_ack(reader, fai
 
 
 @pytest.mark.browser
+@pytest.mark.parametrize("failure", [False, True])
+def test_jump_past_unloaded_history_reads_and_acknowledges_the_chat(reader, failure):
+    data = _logs(390 if not failure else 245, workload=True)
+    page, _, acks, _, _ = reader(data, 25 * 11, older="fail" if failure else "ok")
+    _ready(page)
+    expect(page.locator(DIVIDER)).to_have_attribute("data-older-than-window", "1")
+    page.locator("#chat-jump-latest").click()
+    last = data[-1]["id"]
+    assert page.evaluate("() => [_chatReadReceipt(_chatPositionKey()), _loadSeenActivity()[currentScope].lastLogId]") == [
+        last, last,
+    ]
+    expect(page.locator(DIVIDER)).to_have_count(0)
+    page.wait_for_function("() => _tgReadSent.size > 0", timeout=6000)
+    assert [ack["last_seen_log_id"] for ack in acks] == [max(row["id"] for row in data if row["type"] == "text")]
+
+
+@pytest.mark.browser
 @pytest.mark.parametrize("status", [200, 304])
 def test_switch_cancels_warm_expansion_and_retry_reopens_uncovered_receipt(reader, status):
-    data = _logs(280)
+    data = _logs(180)
     page, requests, acks, held, controls = reader(data, data[-1]["id"])
     _ready(page)
     page.evaluate("() => selectAgent('beta')")
@@ -287,7 +308,7 @@ def test_read_expanded_chat_reopens_with_only_the_standard_tail(reader):
     _ready(page)
     expect(page.locator(DIVIDER)).to_have_count(0)
     assert page.evaluate("_renderedLogIds.size") == 100
-    assert _alpha_requests(requests) == [(LAST_PAGE, 100, None), (2211, 500, None), (LAST_PAGE, 100, '"alpha"')]
+    assert _alpha_requests(requests) == [(LAST_PAGE, 100, None), (2211, 100, None), (LAST_PAGE, 100, '"alpha"')]
 
 
 @pytest.mark.browser

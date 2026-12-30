@@ -487,6 +487,16 @@ function _chatIsStampedMessage(node, includeActivity = false) {
         && !node.classList.contains('hidden') && node.style?.display !== 'none';
 }
 
+// Status rows are stamped too, but only messages can be unread.
+function _chatIsMessageNode(node) {
+    const type = node.dataset.chatTimelineType;
+    return _chatIsStampedMessage(node) && !node.dataset.chatTimelineService && _isChatMessageType(type);
+}
+
+function _isChatMessageType(type) {
+    return !type || type === 'stream' || _CHAT_VISIBLE_CONVERSATION_TYPES.has(type);
+}
+
 function _chatReadAnchorId(node, includeActivity = false) {
     return _chatNodeLogId(node) || (includeActivity ? Number(node.dataset?.chatActivityLogId) : null);
 }
@@ -564,7 +574,8 @@ function _captureChatReadFrontier(options = {}) {
     // Trailing service rows or an unloaded gap can keep the reader off the confirmed end.
     // The newest reply is still read once its own end has been on screen.
     if (activeOrch && !chat._deferredTail && _chatSnapshotReady && typeof _recordReplySeen === 'function') {
-        const covered = trulyAtBottom && typeof _coveredReplyLogId === 'function'
+        // The cursor can point above an unloaded gap, at a reply nobody has seen.
+        const covered = trulyAtBottom && !meta?.unreadGap && typeof _coveredReplyLogId === 'function'
             ? _coveredReplyLogId(activeOrch, endedReplyId)
             : endedReplyId;
         _recordReplySeen(activeOrch, covered);
@@ -573,7 +584,8 @@ function _captureChatReadFrontier(options = {}) {
     if (trulyAtBottom && lastStampedId) {
         lastVisibleId = Math.max(lastVisibleId || 0, lastStampedId);
     }
-    if (trulyAtBottom && !chat._deferredTail && meta?.unreadAfter && _chatSnapshotReady) {
+    // Folded steps have no stamped bubble, so the end of the chat is the journal cursor.
+    if (trulyAtBottom && !chat._deferredTail && meta && _chatSnapshotReady) {
         lastVisibleId = Math.max(lastVisibleId || 0, meta.lastId);
     }
     if (lastVisibleId) _saveChatReadReceipt(key, lastVisibleId);
@@ -596,6 +608,16 @@ function _captureChatReadFrontier(options = {}) {
             }
         }
     }
+}
+
+// Reaching the end reads the chat even when older unread rows were never loaded. Only a
+// deliberate move there counts: a short window can fit the screen as soon as it opens.
+function _releaseUnreadGap(chat) {
+    const meta = _chatLogView();
+    if (!meta?.unreadGap || chat.scrollHeight - chat.scrollTop - chat.clientHeight > 4) return;
+    meta.unreadGap = false;
+    [...chat.children].find(node => node.dataset.olderThanWindow)?.remove();
+    _scheduleChatReadCapture();
 }
 
 const _TG_READ_POLL_ENABLED = document.querySelector('meta[name="tg-read-poll"]')?.content === 'enabled';
@@ -714,7 +736,7 @@ function _countUnreadBelowViewport(chat = $('#chat')) {
     const bounds = chat.getBoundingClientRect();
     if (bounds.height <= 0 || bounds.width <= 0) return count;
     for (const node of chat.children) {
-        if (!_chatIsStampedMessage(node) || _chatNodeLogId(node) <= lastRead) continue;
+        if (!_chatIsMessageNode(node) || _chatNodeLogId(node) <= lastRead) continue;
         const rect = node.getBoundingClientRect();
         if (rect.height > 0 && rect.width > 0 && rect.top >= bounds.bottom - 1) {
             count += 1;
@@ -777,9 +799,10 @@ function _syncChatJumpButton() {
     button.classList.remove('hidden');
 }
 
-function _markChatHasNewBelow() {
+function _markChatHasNewBelow(type) {
     const chat = $('#chat');
     if (scrollAfterLoad) return;
+    if (!_isChatMessageType(type)) return _syncChatJumpButton();
     if (_chatIsDocumentVisible() && _chatAtBottom(chat) && _countUnreadBelowViewport(chat) === 0) return;
     _chatHasNewBelow = true;
     _syncChatJumpButton();
@@ -792,6 +815,10 @@ function _markChatHasNewBelow() {
 let _followPinRaf = null;
 // Поднимается обработчиками ввода и означает «следующее событие scroll — от юзера».
 let _userScrolled = false;
+// The same input points towards the end of the chat.
+let _chatEndIntent = false;
+const _CHAT_END_KEYS = new Set(['End', 'PageDown', 'ArrowDown', ' ']);
+const _CHAT_START_KEYS = new Set(['Home', 'PageUp', 'ArrowUp']);
 function _pinChatBottom(chat) {
     chat.scrollTop = chat.scrollHeight;
 }
@@ -806,19 +833,18 @@ function _pinChatBottom(chat) {
 const MAX_CHAT_NODES_DETACHED = 300;
 function _trimChatNodes(chat) {
     if (!chat || _replayingHistory) return;
-    const meta = _chatLogView();
-    const follow = _chatFollow && !meta?.unreadGap && !chat._deferredTail;
+    const follow = _chatFollow && !chat._deferredTail;
     const limit = follow ? _chatTrimLimit : Math.max(MAX_CHAT_NODES_DETACHED, _chatTrimLimit);
     if (chat.children.length <= limit) return;
     chat._trimmed = true;
     while (chat.children.length > limit) {
         const node = follow ? chat.firstChild : chat.lastChild;
         const id = _chatReadAnchorId(node, true);
-        if (!follow && id && meta?.unreadAfter) {
+        if (!follow && id) {
             // The journal can replay this suffix when the reader reaches the end of the mounted window.
             chat._deferredTail ??= {firstId: id, messages: 0};
             chat._deferredTail.firstId = Math.min(chat._deferredTail.firstId, id);
-            if (_chatIsStampedMessage(node) && node.getBoundingClientRect().height > 0) chat._deferredTail.messages++;
+            if (_chatIsMessageNode(node) && node.getBoundingClientRect().height > 0) chat._deferredTail.messages++;
         }
         window.disposeVisuals?.(node);
         chat.removeChild(node);
@@ -827,15 +853,14 @@ function _trimChatNodes(chat) {
 
 function _collapseLoadedArchiveAtBottom(chat) {
     if (!_chatFollow || typeof _chatTrimLimit === 'undefined'
-        || _chatTrimLimit === MAX_CHAT_NODES || _chatLogView()?.unreadGap || chat?._deferredTail) return;
+        || _chatTrimLimit === MAX_CHAT_NODES || chat?._deferredTail) return;
     _chatTrimLimit = MAX_CHAT_NODES;
     _trimChatNodes(chat);
 }
 
 function _chatReaderCanFollow(chat) {
-    const meta = _chatLogView();
-    if (meta?.unreadGap || chat._deferredTail) return false;
-    const atEnd = meta?.unreadAfter ? chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2 : _chatAtBottom(chat);
+    if (chat._deferredTail) return false;
+    const atEnd = _chatLogView()?.unreadAfter ? chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2 : _chatAtBottom(chat);
     return atEnd && _countUnreadBelowViewport(chat) === 0;
 }
 
@@ -849,7 +874,7 @@ function _keepPinnedIfFollowing() {
     });
 }
 
-function _scrollChatToBottom(behavior = 'auto') {
+function _scrollChatToBottom() {
     const chat = $('#chat');
     if (!chat) return;
     if (_refreshDeferredChatTail(chat, true)) return;
@@ -857,18 +882,15 @@ function _scrollChatToBottom(behavior = 'auto') {
     _chatHasNewBelow = false;
     _chatFollow = true;
     _collapseLoadedArchiveAtBottom(chat);
-    if (behavior === 'auto') {
-        chat.scrollTop = chat.scrollHeight;
-        _atBottomCache = null;
-        _captureChatReadFrontier();
-    } else {
-        chat.scrollTo({top: chat.scrollHeight, behavior});
-    }
+    chat.scrollTop = chat.scrollHeight;
+    _atBottomCache = null;
+    _releaseUnreadGap(chat);
+    _captureChatReadFrontier();
     _syncChatJumpButton();
 }
 
 function _refreshDeferredChatTail(chat, jump = false) {
-    if (!chat._deferredTail || _chatLogView()?.unreadGap) return false;
+    if (!chat._deferredTail) return false;
     if (_chatSnapshotReady && !chat.inert && chat.dataset.offlineSnapshot !== '1') {
         _dropChatSnapshot(chat._snapshot);
         void _showChatFor(selectedAgent, currentScope, {preserveExisting: true, restoreUnread: !jump});
@@ -1172,6 +1194,13 @@ function _syncChatTimelineViewport(chat, track) {
     viewport.style.height = `${scrollHeight ? Math.min(100, clientHeight / scrollHeight * 100) : 100}%`;
 }
 
+function _settleChatTimelineMove(chat) {
+    _releaseUnreadGap(chat);
+    _chatFollow = _chatAtBottom(chat);
+    if (_chatFollow) _collapseLoadedArchiveAtBottom(chat);
+    _syncChatJumpButton();
+}
+
 function _initChatTimelineTrack(chat, track, signal) {
     const viewport = document.createElement('div');
     viewport.className = 'chat-timeline-viewport';
@@ -1239,9 +1268,7 @@ function _initChatTimelineTrack(chat, track, signal) {
             }
             scrub(event.clientY, scrubbing ? offset : chat.clientHeight / 2);
         } else if (!scrubbing) return;
-        _chatFollow = _chatAtBottom(chat);
-        if (_chatFollow) _collapseLoadedArchiveAtBottom(chat);
-        _syncChatJumpButton();
+        _settleChatTimelineMove(chat);
     };
     track.addEventListener('pointerup', finish, {signal});
     track.addEventListener('pointercancel', finish, {signal});
@@ -1290,7 +1317,7 @@ function _cancelFastScrollChat() {
     }
 }
 
-function _fastSmoothScrollChat(chat, targetTop, durationMs = 160) {
+function _fastSmoothScrollChat(chat, targetTop, durationMs = 160, onSettled = null) {
     if (!chat) return;
     _cancelFastScrollChat();
     const liveGoal = () => {
@@ -1305,6 +1332,7 @@ function _fastSmoothScrollChat(chat, targetTop, durationMs = 160) {
         chat.scrollTop = initialGoal;
         _atBottomCache = null;
         _syncChatJumpButton();
+        onSettled?.();
         return;
     }
     const t0 = performance.now();
@@ -1320,6 +1348,7 @@ function _fastSmoothScrollChat(chat, targetTop, durationMs = 160) {
             _chatFastScrollRaf = 0;
             chat.scrollTop = goal;
             _syncChatJumpButton();
+            onSettled?.();
         }
     };
     _chatFastScrollRaf = requestAnimationFrame(step);
@@ -1343,7 +1372,12 @@ function _jumpChatTimelineNode(node, marker) {
         const rect = node.getBoundingClientRect();
         const top = rect.top - chat.getBoundingClientRect().top + chat.scrollTop;
         const target = top + (rect.height - chat.clientHeight) / 2;
-        _fastSmoothScrollChat(chat, target, 160);
+        _fastSmoothScrollChat(chat, target, 160, () => {
+            // A jump that stops short of the end, or cannot scroll at all, reads nothing.
+            if (chat._deferredTail || chat.scrollHeight <= chat.clientHeight
+                || chat.scrollHeight - chat.scrollTop - chat.clientHeight > 4) return;
+            _settleChatTimelineMove(chat);
+        });
     } else {
         node.scrollIntoView({block: 'center', behavior: 'smooth'});
     }
@@ -1454,7 +1488,7 @@ function _prepareChatAnchorRestore(enable = true) {
         cancelAnimationFrame(_chatReadCaptureRaf);
         _chatReadCaptureRaf = null;
     }
-    _chatUserScrolledSinceLoad = false;
+    _chatUserScrolledSinceLoad = _userScrolled = _chatEndIntent = false;
     const key = _chatPositionKey();
     const afterId = enable ? _chatReadReceipt(key) : null;
     _pendingChatRestore = afterId ? {key, afterId} : null;
@@ -1526,7 +1560,7 @@ function _restoreChatAnchor(key) {
     _pendingChatRestore = null;
     const divider = _placeUnreadDivider(chat, pending.afterId);
     if (!divider) {
-        _scrollChatToBottom('auto');
+        _scrollChatToBottom();
         scrollAfterLoad = false;
         _captureChatReadFrontier();
         return false;
@@ -1571,6 +1605,17 @@ function initChatPositionMemory() {
     chat.classList.add('chat-scroller');
     chat._positionController = new AbortController();
     const {signal} = chat._positionController;
+    // Returns true when the view is being replaced by a fresh tail.
+    const followReader = () => {
+        if (_chatEndIntent) _releaseUnreadGap(chat);
+        if (chat._deferredTail && chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2) {
+            _captureChatReadFrontier();
+            if (_refreshDeferredChatTail(chat)) return true;
+        }
+        _chatFollow = _chatReaderCanFollow(chat);
+        _collapseLoadedArchiveAtBottom(chat);
+        return false;
+    };
     chat.addEventListener('scroll', () => {
         _atBottomCache = null;   // положение изменилось — кеш кадра больше не годится
         if (_TG_READ_ACK_ENABLED && !_tgReadAtBottom(chat)) _leaveTgReadView();
@@ -1581,32 +1626,63 @@ function initChatPositionMemory() {
         // следование выключалось на ровном месте. Кнопку и отметку прочтения обновляем
         // в любом случае.
         if (_userScrolled) {
-            _userScrolled = false;
-            if (chat._deferredTail && chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2) {
-                _captureChatReadFrontier();
-                if (_refreshDeferredChatTail(chat)) return;
-            }
-            _chatFollow = _chatReaderCanFollow(chat);
-            _collapseLoadedArchiveAtBottom(chat);
+            if (followReader()) return;
+            // One key press or drag sends many scroll events, so the input lasts until scrollend.
+            if (!('onscrollend' in chat)) _userScrolled = _chatEndIntent = false;
         }
+        _syncChatJumpButton();
+        _scheduleChatReadCapture();
+    }, {passive: true, signal});
+    chat.addEventListener('scrollend', () => {
+        if (!_userScrolled) return;
+        _atBottomCache = null;
+        if (followReader()) return;
+        _userScrolled = _chatEndIntent = false;
         _syncChatJumpButton();
         _scheduleChatReadCapture();
     }, {passive: true, signal});
     // Ввод, которым юзер двигает чат: колесо, тач, клавиши, перетаскивание полосы.
     // Отпускание кнопки/пальца тоже считаем вводом — иначе после перетаскивания
     // полосы вниз состояние осталось бы от первого события середины жеста.
-    for (const type of ['wheel', 'touchmove', 'touchend', 'keydown', 'pointerdown', 'pointerup']) {
+    const noteInput = (endIntent, atEnd = endIntent) => {
+        _userScrolled = _chatUserScrolledSinceLoad = true;
+        _chatEndIntent = endIntent;
+        // A window that fits the screen sends no scroll event.
+        if (atEnd) _releaseUnreadGap(chat);
+    };
+    chat.addEventListener('wheel', event => {
+        noteInput(!(event.deltaY < 0), event.deltaY > 0 && !event.ctrlKey);
+    }, {passive: true, signal});
+    let touchY = null;
+    chat.addEventListener('touchstart', () => { touchY = null; }, {passive: true, signal});
+    chat.addEventListener('touchmove', event => {
+        const y = event.touches?.[0]?.clientY;
+        noteInput(y < touchY && touchY !== null);
+        touchY = y ?? null;
+    }, {passive: true, signal});
+    // After a click in the chat the page body keeps the focus, but the keys still scroll the chat.
+    document.addEventListener('keydown', event => {
+        const inside = chat.contains(event.target);
+        if (!inside && event.target !== document.body) return;
+        if (event.target.closest('input, textarea, select, [contenteditable]')
+            || (event.key === ' ' && event.target.closest('button'))) return;
+        const end = _CHAT_END_KEYS.has(event.key) && !(event.key === ' ' && event.shiftKey);
+        if (end || event.key === ' ' || _CHAT_START_KEYS.has(event.key)) noteInput(end, end && inside);
+    }, {passive: true, signal});
+    chat.addEventListener('pointerdown', event => {
+        // Only a press on the scrollbar can drag the view to the end.
+        noteInput(event.target === chat && event.offsetX >= chat.clientWidth, false);
+    }, {passive: true, signal});
+    for (const type of ['touchend', 'pointerup']) {
         chat.addEventListener(type, () => {
-            _userScrolled = true;
-            _chatUserScrolledSinceLoad = true;
             // pointerup/touchend приходят ПОСЛЕ последнего scroll — пересчитываем сразу,
-            // иначе состояние осталось бы от середины жеста.
-            if (type === 'pointerup' || type === 'touchend') {
-                _userScrolled = false;
-                _chatFollow = _chatReaderCanFollow(chat);
-                _collapseLoadedArchiveAtBottom(chat);
-                _syncChatJumpButton();
-            }
+            // иначе состояние осталось бы от середины жеста. A flick keeps scrolling after
+            // touchend, so there the input lasts until scrollend.
+            _chatUserScrolledSinceLoad = true;
+            if (type === 'pointerup') _userScrolled = false;
+            _chatFollow = _chatReaderCanFollow(chat);
+            _collapseLoadedArchiveAtBottom(chat);
+            _syncChatJumpButton();
         }, {passive: true, signal});
     }
     // Высота растёт не только от новых узлов: поток дописывает текст в УЖЕ вставленный
@@ -1631,7 +1707,7 @@ function initChatPositionMemory() {
     chat.addEventListener('load', _keepPinnedIfFollowing, {capture: true, signal});
     if (button.dataset.positionReady) return;
     button.dataset.positionReady = '1';
-    button.addEventListener('click', () => _scrollChatToBottom('smooth'));
+    button.addEventListener('click', _scrollChatToBottom);
     document.addEventListener('visibilitychange', () => {
         if (_chatIsDocumentVisible()) {
             _chatDocumentWasVisible = true;
@@ -2305,7 +2381,7 @@ function connectSSE(fromHistoryLoad) {
             } else {
                 const isReminder = typeof _isPostCompactReminder === 'function'
                     && _isPostCompactReminder(l.type, l.content);
-                if (Number.isFinite(l.id) && !isReminder) _markChatHasNewBelow();
+                if (Number.isFinite(l.id) && !isReminder) _markChatHasNewBelow(l.type);
                 else _syncChatJumpButton();
             }
             if (scrollAfterLoad) _scheduleChatInitialSettle();
@@ -5992,10 +6068,38 @@ const _CHAT_VISIBLE_CONVERSATION_TYPES = new Set([
 ]);
 const _historyFetchMeta = new WeakMap();
 const _CHAT_UNREAD_CONTEXT = 15;
-const _CHAT_UNREAD_MAX_ROWS = 2500;
-const _CHAT_UNREAD_PAGE = 500;
+const _CHAT_UNREAD_MAX_ROWS = 200;
+const _CHAT_UNREAD_PAGE = 100;
 const _CHAT_UNREAD_MAX_BYTES = 8 * 1024 * 1024;
-const _CHAT_UNREAD_BUDGET_MS = 6000;
+const _CHAT_UNREAD_BUDGET_MS = 1500;
+
+// Tool, reasoning and status rows after the receipt are not unread messages. A window of
+// nothing else cannot rule out a message above it, so there the receipt stays.
+function _chatUnreadReceipt(rows, afterId, hasMore) {
+    if (!afterId || !(rows.at(-1)?.id > afterId)) return null;
+    const messages = rows.filter(_isVisibleConversationRow);
+    const unknown = !messages.length && hasMore && rows[0].id > afterId;
+    return unknown || messages.at(-1)?.id > afterId ? afterId : null;
+}
+
+// Tool and reasoning steps fold into one card per run; every other row mounts its own node,
+// and so do calls the chat always shows, like messages to other agents.
+function _chatRowFolds(row) {
+    return row.type === 'thinking'
+        || (row.type === 'tool' && _t3IsNoiseCategory(_t3ExtractToolMeta(row.content, row).category));
+}
+
+// Index of the oldest row that still fits a bounded window of mounted nodes.
+function _chatWindowStart(rows) {
+    let nodes = 0, folded = false;
+    for (let index = rows.length - 1; index >= 0; index--) {
+        if (rows[index].type === 'tool_result') continue;  // It joins the card of its call.
+        const step = _chatRowFolds(rows[index]);
+        if (!(step && folded) && ++nodes > _CHAT_UNREAD_MAX_ROWS) return index + 1;
+        folded = step;
+    }
+    return 0;
+}
 
 function _chatUnreadOlderLimit(rows, afterId, hasMore) {
     if (!hasMore || !afterId || !(rows.at(-1)?.id > afterId)) return 0;
@@ -6111,6 +6215,7 @@ async function _backfillEmptyHistory(name, scope, initialRows, signal) {
         visibleCount < _CHAT_BACKFILL_MIN_VISIBLE
         && pagesFetched < _CHAT_BACKFILL_MAX_PAGES
         && oldestId > 1
+        && !_chatWindowStart(combined)
         && !signal?.aborted
     ) {
         const elapsed = nowMs() - startedAt;
@@ -6407,14 +6512,14 @@ async function _fetchHistory(name, scope, signal, afterId = null, receiptSession
     const sessionId = initialRows?.at?.(-1)?.session_id;
     if (!_isChatHistoryPage(initialRows, sessionId, Infinity)) throw new TypeError('Invalid chat tail');
     if (receiptSession && receiptSession !== sessionId) afterId = null;
-    const unreadAfter = initialRows.at(-1)?.id > afterId ? afterId : null;
     const overlap = !unchanged && covered && previous === _lookupChatSnapshot(scope, name)
         ? _chatOverlap(previous, initialRows) : -1;
-    if ((unchanged || overlap >= 0) && (!previous.unreadExpanded || unreadAfter)) {
+    if (unchanged || overlap >= 0) {
         const append = unchanged ? [] : initialRows.slice(overlap);
         const rows = unchanged ? previous.rows.slice()
             : previous.rows.slice(0, previous.rows.length - overlap).concat(initialRows);
-        if (!_chatUnreadOlderLimit(rows, unreadAfter, previous.hasMore)) {
+        const unreadAfter = _chatUnreadReceipt(rows, afterId, previous.hasMore);
+        if ((!previous.unreadExpanded || unreadAfter) && !_chatUnreadOlderLimit(rows, unreadAfter, previous.hasMore)) {
             _historyFetchMeta.set(rows, {reuse: true, unchanged, append, etag, wireTail: initialRows,
                 unreadExpanded: previous.unreadExpanded,
                 hasMore: previous.hasMore, lastId: previous.rows.at(-1).id, unreadAfter, unreadGap: false});
@@ -6422,22 +6527,27 @@ async function _fetchHistory(name, scope, signal, afterId = null, receiptSession
         }
     }
     const tailHasMore = initialRows.length >= _CHAT_PAGE && initialRows[0].id > 1;
-    const result = afterId
-        ? await _expandChatUnreadHistory(name, scope, initialRows, tailHasMore, unreadAfter, signal)
+    const result = afterId && initialRows.some(_isVisibleConversationRow)
+        ? await _expandChatUnreadHistory(name, scope, initialRows, tailHasMore,
+            _chatUnreadReceipt(initialRows, afterId, tailHasMore), signal)
         : await _backfillEmptyHistory(name, scope, initialRows, signal);
     signal?.throwIfAborted();
     if (result.rows.some(row => row.session_id !== sessionId)) throw new TypeError('Mixed chat sessions');
+    const unreadAfter = _chatUnreadReceipt(result.rows, afterId, result.hasMore);
     const receiptBeforeShortTail = Boolean(unreadAfter && !tailHasMore && result.rows[0].id > unreadAfter);
-    _historyFetchMeta.set(result.rows, {
-        hasMore: result.hasMore || receiptBeforeShortTail,
+    const start = _chatWindowStart(result.rows);
+    const rows = start ? result.rows.slice(start) : result.rows;
+    const hasMore = result.hasMore || receiptBeforeShortTail || start > 0;
+    _historyFetchMeta.set(rows, {
+        hasMore,
         backfilled: result.backfilled,
         unreadExpanded: Boolean(unreadAfter && result.rows.length > initialRows.length),
         unreadAfter,
-        unreadGap: Boolean(unreadAfter && (result.hasMore || receiptBeforeShortTail) && result.rows[0].id > unreadAfter),
+        unreadGap: Boolean(unreadAfter && hasMore && rows[0].id > unreadAfter),
         etag: result.failedSoft ? '' : (unchanged ? previous.etag : etag),
         wireTail: initialRows,
     });
-    return result.rows;
+    return rows;
 }
 
 function _chatTailUrl(name, scope) {
@@ -7032,8 +7142,16 @@ function _mountChatMemoryPreview(chat, entry, receipt, receiptSession) {
     chat.dataset.agent = entry.agent;
     chat.dataset.scope = entry.scope;
     delete chat.dataset.offlineSnapshot;
-    const unreadAfter = receiptSession === entry.sessionId && entry.rows.at(-1)?.id > receipt?.afterId
-        ? receipt.afterId : null;
+    const unreadAfter = receiptSession === entry.sessionId
+        ? _chatUnreadReceipt(entry.rows, receipt?.afterId, entry.hasMore) : null;
+    // A long live session grows the cached rows far beyond what a reopened chat should render.
+    let start = entry.rows.length - _CHAT_UNREAD_MAX_ROWS;
+    while (start > 0 && !_chatCoverage(entry.rows.slice(start), true)) start -= _CHAT_PAGE;
+    start = Math.max(start, _chatWindowStart(entry.rows));
+    if (start > 0) {
+        entry.rows = entry.rows.slice(start);
+        entry.hasMore = true;
+    }
     const unreadGap = Boolean(unreadAfter && entry.hasMore && entry.rows[0].id > unreadAfter);
     _renderHistory(entry.agent, entry.rows, {hasMore: entry.hasMore, preview: true, unreadAfter, unreadGap});
     const divider = unreadAfter ? _placeUnreadDivider(chat, unreadAfter) : null;
@@ -7199,7 +7317,7 @@ async function _loadChatFor(name, scope, options) {
         clearSlowFallback();
         if (!_chatLoadIsCurrent(generation, name, scope)) return false;
         const fetchMeta = _historyFetchMeta.get(rows);
-        if (receiptSession && receiptSession !== rows.at(-1)?.session_id) _pendingChatRestore = null;
+        if (!fetchMeta?.unreadAfter) _pendingChatRestore = null;
         if (preview && fetchMeta?.reuse) {
             await new Promise(resolve => setTimeout(resolve, 0));
             if (!_chatLoadIsCurrent(generation, name, scope) || controller.signal.aborted) return false;

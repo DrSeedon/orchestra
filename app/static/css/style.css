@@ -273,6 +273,8 @@ code, pre, kbd, samp, .font-mono,
 }
 .chat-jump-latest.hidden { display: none; }
 .chat-jump-latest.has-unread { border-color: var(--accent); }
+/* The label is redrawn as rows arrive. A press on a replaced child would never become a click. */
+.chat-jump-latest > * { pointer-events: none; }
 .chat-jump-badge {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 18px; height: 18px; padding: 0 5px;

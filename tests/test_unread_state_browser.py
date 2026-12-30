@@ -202,7 +202,7 @@ def test_reply_read_to_its_end_above_service_rows_stays_read(dashboard, beta_pag
     _assert_stays_read(dashboard, beta_page)
 
 
-def test_newest_reply_after_unloaded_gap_stays_read_but_keeps_position(dashboard, beta_page):
+def test_newest_reply_after_unloaded_gap_stays_read(dashboard, beta_page):
     dashboard.older_status = 503
     _arrive(dashboard, beta_page, *(_row("alpha", 20 + i) for i in range(200)))
     dashboard.select(beta_page, "alpha")
@@ -213,7 +213,7 @@ def test_newest_reply_after_unloaded_gap_stays_read_but_keeps_position(dashboard
     beta_page.locator("#chat-jump-latest").click()
     beta_page.wait_for_function("() => { const c = $('#chat'); return c.scrollHeight - c.scrollTop - c.clientHeight <= 2; }")
     beta_page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
-    assert beta_page.evaluate("_chatReadReceipt(_chatPositionKey())") == 10
+    assert beta_page.evaluate("_chatReadReceipt(_chatPositionKey())") == 219
     _assert_stays_read(dashboard, beta_page)
 
 

@@ -8616,7 +8616,7 @@ function _t3GetOrCreateGroup(chat, anchor, ts, options) {
     else chat.appendChild(group);
     if (!replaying && !anchor && canFollow && !insertionPoint) chat.scrollTop = chat.scrollHeight;
     else if (!replaying && !anchor && !canFollow && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
-        _markChatHasNewBelow();
+        _markChatHasNewBelow('tool');
     }
     return group;
 }
@@ -8821,7 +8821,7 @@ function _t3CreateRestartCluster(chat, anchor, ts) {
     else chat.appendChild(cluster);
     if (!replaying && !anchor && canFollow && !insertionPoint) chat.scrollTop = chat.scrollHeight;
     else if (!replaying && !anchor && !canFollow && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
-        _markChatHasNewBelow();
+        _markChatHasNewBelow('status');
     }
     return cluster;
 }
@@ -9538,7 +9538,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         } else {
             inserted = chat.appendChild(el);
         }
-        if (!replayingHistory && !scrollAfterLoad && !canFollow) _markChatHasNewBelow();
+        if (!replayingHistory && !scrollAfterLoad && !canFollow) _markChatHasNewBelow(type);
         return inserted;
     };
     const _insertAndFollow = (el, afterInsert, insertOptions) => {
@@ -9556,6 +9556,8 @@ function addChatEntry(type, content, ts, anchor, payload) {
             chat.scrollTop = chat.scrollHeight;
             if (typeof _scheduleChatReadCapture === 'function') _scheduleChatReadCapture();
         }
+        // Status rows and cards return without a trim of their own.
+        if (!anchor && typeof _trimChatNodes === 'function') _trimChatNodes(chat);
         return inserted;
     };
 

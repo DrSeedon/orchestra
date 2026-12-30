@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Reading a dashboard chat to its end keeps it read across project switches and reloads, even when older unread messages were not loaded. Opening a chat with a long unread backlog loads at most 200 recent log rows instead of 2,500, "New below" jumps at once and no longer loses clicks while messages arrive, and tool or status rows alone no longer count as unread.
+
 - **Added** Isolated Antigravity projects recycle idle ACP processes and limit new starts under host memory pressure.
 
 - **Fixed** Handoffs keep reply routing through recovery, prevent duplicate submissions and support optional local failure notices.

@@ -59,17 +59,17 @@ async function main() {
     const receipt = 40 * 11 + 4;
     const cold = reader(data);
     const {rows, meta} = await cold.open(receipt);
-    assert.deepEqual(rows.map(row => row.id), data.slice(25).map(row => row.id), 'the cold tail must reach the persisted receipt');
-    assert.equal(meta.unreadGap, false);
-    assert.deepEqual(cold.calls.map(call => call.limit), [100, 500, 500, 500]);
+    assert.deepEqual(rows.map(row => row.id), data.slice(-200).map(row => row.id), 'the cold window must stay bounded');
+    assert.equal(meta.unreadGap, true);
+    assert.deepEqual(cold.calls.map(call => call.limit), [100, 100]);
 
     for (const status of [200, 304]) {
         const tail = data.slice(-100);
         const warm = reader(data, {status, previous: {etag: '"tail"', rows: tail, wireTail: tail, hasMore: true}});
         const expanded = await warm.open(receipt);
-        assert.equal(expanded.rows[0].id, data[25].id);
+        assert.equal(expanded.rows[0].id, data.at(-200).id);
         assert.equal(expanded.meta.reuse, undefined, 'a prepended window cannot promote the old frame');
-        assert.equal(warm.calls.length, 4);
+        assert.equal(warm.calls.length, 2);
     }
 
     for (const afterId of [null, data.at(-1).id, data.at(-50).id]) {
@@ -78,7 +78,7 @@ async function main() {
         assert.equal(ordinary.calls.length, 1);
     }
 
-    const short = reader(logs(350), {short: 37});
+    const short = reader(logs(200), {short: 37});
     const shortResult = await short.open(30 * 11 + 4);
     assert.equal(shortResult.rows[0].id, 16 * 11);
     assert.equal(shortResult.meta.unreadGap, false);
@@ -92,7 +92,7 @@ async function main() {
 
     const limit = reader(logs(3000));
     const capped = await limit.open(11);
-    assert.equal(capped.rows.length, 2500);
+    assert.equal(capped.rows.length, 200);
     assert.equal(capped.meta.unreadGap, true);
     assert.equal(capped.meta.hasMore, true);
 
