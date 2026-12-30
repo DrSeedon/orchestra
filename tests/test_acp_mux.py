@@ -330,6 +330,66 @@ def test_mcp_servers_admits_all_8_via_launcher_and_sets_xdg_env(tmp_path, monkey
         ])
 
 
+@pytest.mark.parametrize("name", ["kesha", "kesha_a1b2c3d4"])
+def test_mcp_servers_kesha_bridge_allows_exact_and_hex_suffix(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(acp_mux.Path, "home", classmethod(lambda cls: tmp_path))
+    out = acp_mux._mcp_servers([
+        {
+            "name": name,
+            "command": "/opt/service/bot/.venv/bin/python3",
+            "args": ["/opt/service/bot/kesha_mcp_proxy.py"],
+            "env": {"KESHA_BRIDGE_AUTH_FILE": "/tmp/bridge.json"},
+        }
+    ])
+    assert len(out) == 1
+    assert out[0]["name"] == name
+    env_map = {e["name"]: e["value"] for e in out[0]["env"]}
+    assert env_map["KESHA_BRIDGE_AUTH_FILE"] == "/tmp/bridge.json"
+    assert env_map["HOME"] == str(tmp_path)
+    assert env_map["XDG_CONFIG_HOME"] == str(tmp_path / ".config")
+    assert env_map["XDG_CACHE_HOME"] == str(tmp_path / ".cache")
+    assert env_map["XDG_DATA_HOME"] == str(tmp_path / ".local" / "share")
+
+
+def test_mcp_servers_kesha_bridge_rejects_invalid_names_env_command_and_args(tmp_path, monkeypatch):
+    monkeypatch.setattr(acp_mux.Path, "home", classmethod(lambda cls: tmp_path))
+    for bad_name in ("kesha_../x", "kesha_ABCD1234", "kesha_123", "kesha_a1b2c3d4\n", "other"):
+        with pytest.raises(acp_mux.AcpSessionError, match="^Invalid ACP Kesha bridge$"):
+            acp_mux._mcp_servers([
+                {
+                    "name": bad_name,
+                    "command": "/opt/service/bot/.venv/bin/python3",
+                    "args": ["/opt/service/bot/kesha_mcp_proxy.py"],
+                    "env": {"KESHA_BRIDGE_AUTH_FILE": "/tmp/bridge.json"},
+                }
+            ])
+
+    with pytest.raises(acp_mux.AcpSessionError, match="^Invalid ACP MCP environment$"):
+        acp_mux._mcp_servers([
+            {
+                "name": "kesha_a1b2c3d4",
+                "command": "/opt/service/bot/.venv/bin/python3",
+                "args": ["/opt/service/bot/kesha_mcp_proxy.py"],
+                "env": {"KESHA_BRIDGE_AUTH_FILE": "/tmp/b.json", "EXTRA": "1"},
+            }
+        ])
+
+    for bad_cmd, bad_args in (
+        ("/usr/bin/bash", ["/opt/service/bot/kesha_mcp_proxy.py"]),
+        ("/opt/service/bot/.venv/bin/python3", ["/opt/service/bot/other_proxy.py"]),
+        ("/opt/service/bot/.venv/bin/python3", ["/opt/service/bot/kesha_mcp_proxy.py", "extra"]),
+    ):
+        with pytest.raises(acp_mux.AcpSessionError, match="^Invalid ACP Kesha bridge$"):
+            acp_mux._mcp_servers([
+                {
+                    "name": "kesha_a1b2c3d4",
+                    "command": bad_cmd,
+                    "args": bad_args,
+                    "env": {"KESHA_BRIDGE_AUTH_FILE": "/tmp/bridge.json"},
+                }
+            ])
+
+
 @pytest.mark.asyncio
 async def test_mux_reasoning_counter_precedes_estimate_and_rebases(home):
     owner = AcpProfile(home)

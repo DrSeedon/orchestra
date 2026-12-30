@@ -234,7 +234,8 @@ def _mcp_servers(configs):
         # deliberately absent; no inherited credential/proxy overrides cross here.
         if not isinstance(env, dict) or not set(env) <= {"KESHA_BRIDGE_AUTH_FILE"}:
             raise AcpSessionError("Invalid ACP MCP environment")
-        if env and (name != "kesha" or Path(command).name not in ("python", "python3")
+        if env and (not re.fullmatch(r"kesha(?:_[0-9a-f]{8})?", name)
+                    or Path(command).name not in ("python", "python3")
                     or len(args) != 1 or Path(args[0]).name != "kesha_mcp_proxy.py"
                     or not all(isinstance(value, str) for value in env.values())):
             raise AcpSessionError("Invalid ACP Kesha bridge")
