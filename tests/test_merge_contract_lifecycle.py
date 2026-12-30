@@ -248,3 +248,83 @@ async def test_matching_contract_completes_and_archives_after_commit_link(bound)
     assert result["finalization"]["stage"] == "APPLIED"
     assert tm.api_get_task("42", "sample")["status"] == "done"
     deps.manager.remove.assert_awaited_once_with("worker", force=False)
+
+
+@pytest.mark.asyncio
+async def test_explicit_task_id_with_continue_gives_clear_unpersisted_refusal(bound):
+    refused, status = await ops.accept_merge_operation(
+        **bound,
+        task_id="42",
+        task_outcome="continue",
+        merge_schema_version=2,
+        auto_archive=False,
+    )
+    assert status == 400
+    assert refused["error"]["code"] == "TASK_OUTCOME_REQUIRED"
+    assert refused["commit_point"] == "NOT_REACHED"
+    msg = refused["error"]["message"].lower()
+    assert "task_id" in msg
+    assert "omit task_id" in msg
+    assert "continue" in msg
+    assert refused["next_action"]["code"] != "CHECK_SAME_OPERATION"
+    assert refused["next_action"]["code"] == "FIX_REQUEST_THEN_NEW_OPERATION"
+    assert not ops.get_operation_record(bound["operation_id"])
+
+
+@pytest.mark.asyncio
+async def test_preaccept_refusals_do_not_emit_check_same_operation(bound):
+    cases = [
+        (
+            {**bound, "auto_archive": True, "task_outcome": "continue", "merge_schema_version": 2},
+            400,
+            "INVALID_AUTO_ARCHIVE",
+        ),
+        (
+            {**bound, "expected_head": "0" * 40},
+            409,
+            "WORK_HEAD_CHANGED",
+        ),
+        (
+            {**bound, "name": "nonexistent-worker"},
+            404,
+            "SESSION_NOT_FOUND",
+        ),
+        (
+            {**bound, "auto_archive": True},
+            400,
+            "TASK_OUTCOME_REQUIRED",
+        ),
+    ]
+    for kwargs, expected_status, expected_code in cases:
+        refused, status = await ops.accept_merge_operation(**kwargs)
+        assert status == expected_status, (expected_code, status, refused)
+        assert refused["error"]["code"] == expected_code
+        assert refused["commit_point"] == "NOT_REACHED"
+        assert refused["next_action"]["code"] != "CHECK_SAME_OPERATION"
+        expected_action = (
+            "FIX_REQUEST_THEN_NEW_OPERATION"
+            if expected_code == "TASK_OUTCOME_REQUIRED"
+            else "FIX_INPUT_THEN_NEW_OPERATION"
+        )
+        assert refused["next_action"]["code"] == expected_action
+        assert not ops.get_operation_record(bound["operation_id"])
+
+    assert ops._base_result(bound["operation_id"], "RUNNING")["next_action"]["code"] == "CHECK_SAME_OPERATION"
+
+
+@pytest.mark.asyncio
+async def test_continue_with_omitted_task_id_still_succeeds(bound):
+    before = _head(bound["scope"])
+    key = await _admit(bound, task_outcome="continue", merge_schema_version=2)
+    record = ops.get_operation_record(key)
+    assert record["accepted_admission"]["task_outcome"] == "continue"
+    assert ops.claim_operation(key, "owner") is True
+    assert ops.get_operation_result(key)["next_action"]["code"] == "CHECK_SAME_OPERATION"
+    with db._conn() as conn:
+        conn.execute("UPDATE merge_operations SET state='PENDING', owner_token='' WHERE operation_id=?", (key,))
+    await ops._run_operation(key)
+    result = ops.get_operation_result(key)
+    assert result["operation_state"] == "SUCCEEDED", result
+    assert result["finalization"]["outcome"] == "continue"
+    assert _head(bound["scope"]) != before
+    _assert_open()

@@ -306,9 +306,16 @@ def _base_result(
         "next_task": {"status": "NOT_REQUESTED"},
         "error": error,
         "warnings": [],
-        "next_action": next_action or _action(
-            "CHECK_SAME_OPERATION",
-            f"Check operation {operation_id}; do not merge manually.",
+        "next_action": next_action or (
+            _action(
+                "CHECK_SAME_OPERATION",
+                f"Check operation {operation_id}; do not merge manually.",
+            )
+            if active or commit_point != "NOT_REACHED"
+            else _action(
+                "FIX_INPUT_THEN_NEW_OPERATION",
+                "No merge operation was persisted (commit_point=NOT_REACHED). Fix the reported error and start a new merge_worker call without reusing this operation_id; do not merge manually.",
+            )
         ),
     }
 
@@ -667,7 +674,13 @@ def resolve_operation(
             "reason is required: it is the record of how the outcome was reconciled",
             operation_id=operation_id, status=400,
         )
-        return _base_result(operation_id, "FAILED", error=error), 400
+        return _base_result(
+            operation_id, "FAILED", error=error,
+            next_action=_action(
+                "FIX_INPUT_THEN_RETRY_RESOLUTION",
+                "Provide a non-empty reason and call resolve_merge_operation again.",
+            ),
+        ), 400
     from app import tm
     with tm.active_runtime().operation():
         with _conn() as connection:
@@ -2893,7 +2906,14 @@ async def accept_merge_operation(
     digest = request_hash(request)
     if existing:
         if existing.get("accepted_admission", {}).get("acceptance_decision") and not accepting_actor:
-            return _base_result(canonical_id, "FAILED", error=_error("MERGE_ACCEPTOR_REQUIRED", "An authenticated acceptor is required (orchestrator, owner, or full-cycle parent into its own branch)", operation_id=canonical_id, status=403)), 403
+            return _base_result(
+                canonical_id, "FAILED",
+                error=_error("MERGE_ACCEPTOR_REQUIRED", "An authenticated acceptor is required (orchestrator, owner, or full-cycle parent into its own branch)", operation_id=canonical_id, status=403),
+                next_action=_action(
+                    "CHECK_SAME_OPERATION",
+                    f"Check operation {canonical_id}; do not merge manually.",
+                ),
+            ), 403
         if existing["request_hash"] != digest:
             return _idempotency_conflict(canonical_id, existing, digest), 409
         if existing["state"] == "PENDING":
@@ -3027,13 +3047,37 @@ async def accept_merge_operation(
             or (task_outcome.strip() and merge_schema_version != 2)
             or (outcome != "complete" and (auto_archive or request.get("next_task_id") or request.get("task_id")))
         ):
+            if (
+                outcome != "complete"
+                and request.get("task_id")
+                and not (auto_archive or request.get("next_task_id"))
+                and (not task_outcome.strip() or merge_schema_version == 2)
+            ):
+                message = (
+                    "Explicit task_id requires task_outcome='complete'; "
+                    "omit task_id to continue the worker's already-bound task."
+                )
+            else:
+                message = (
+                    "Use task_outcome='complete' (with merge_schema_version=2) for "
+                    "auto_archive, next_task_id, or explicit task_id. Omit task_id and "
+                    "task_outcome (or use task_outcome='continue' without task_id) to "
+                    "continue the bound task."
+                )
             error = _error(
                 "TASK_OUTCOME_REQUIRED",
-                "Use merge_schema_version=2 and task_outcome='complete' for archive or handoff. "
-                "An omitted outcome continues the bound task.",
+                message,
                 operation_id=canonical_id, status=400,
             )
-            return _base_result(canonical_id, "FAILED", error=error), 400
+            return _base_result(
+                canonical_id, "FAILED", error=error,
+                next_action=_action(
+                    "FIX_REQUEST_THEN_NEW_OPERATION",
+                    "No merge operation was persisted. Omit task_id to continue the "
+                    "bound task, or pass task_outcome='complete' to close/promote it, "
+                    "then start a new merge_worker call.",
+                ),
+            ), 400
         accepted["admission"]["task_outcome"] = outcome
         # An unresolved binding cannot acquire a newly created contract at execution.
         accepted["admission"].setdefault("contract", {})
