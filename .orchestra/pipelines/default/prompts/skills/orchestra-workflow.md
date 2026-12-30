@@ -1,6 +1,6 @@
 ---
 name: orchestra-workflow
-description: "Use when running Triplet/Quartet councils (blind, cross-critique, red team), parallel review or pipelines. Триггеры: квартет, триплет, консилиум, слепое ревью, 2 или 3 раунда."
+description: "Use when running Duplet/Triplet/Quartet councils (blind, cross-critique, red team), parallel review or pipelines. Триггеры: квартет, триплет, дуплет, консилиум, слепое ревью, 2 или 3 раунда."
 ---
 
 # Native workflows
@@ -20,6 +20,7 @@ Use `script` for inline Python; run trusted code only. Paths stay in project/par
 Top-level `await` works. Globals/imports from `orchestra_wf`: primitives, `args`, `RUN_ID`, `SCOPE`, `CWD`, `RESULTS_PATH`, `WorkflowResult`, `WorkflowError`, `SchemaValidationError`.
 
 `hubopus`/`hubsonnet` are studio-only, even on direct owner orders. Outside designated studio projects, councils may substitute an admitted dedicated Claude Opus 5.6 profile from `<overlay-context>` for `hubopus`. Use distinct families (at most one Gemini).
+- **Duplet:** `["hubastra", "hubopus"]` (outside designated studio projects, substitute an admitted dedicated Claude Opus 5.6 profile configured in private `<overlay-context>` for `hubopus`)
 - **Triplet:** `["hubastra", "hubopus", "hubneon"]`
 - **Quartet:** `["hubastra", "hubopus", "hubneon", "hubgrok"]`
 
@@ -31,7 +32,7 @@ Blind review or independent parallel coverage.
 
 ```python
 phase("blind-council")
-models = ["hubastra", "hubopus", "hubneon", "hubgrok"]  # omit hubgrok for Triplet
+models = ["hubastra", "hubopus", "hubneon", "hubgrok"]  # omit hubgrok for Triplet; also omit hubneon for Duplet
 answers = await parallel(
     models,
     lambda m: agent(args["question"] + "\nRead only. Reply here; no peer messages.", model=m),
@@ -47,7 +48,7 @@ Simple, quick choices only. Reuse handles; stop after round 2. B/C require unsig
 
 ```python
 phase("round1-blind")
-models = ["hubastra", "hubopus", "hubneon"]  # + "hubgrok" for Quartet
+models = ["hubastra", "hubopus", "hubneon"]  # omit hubneon for Duplet; + "hubgrok" for Quartet
 labels = ["Response A", "Response B", "Response C", "Response D"]
 handles = [agent(model=m) for m in models]
 r1 = await parallel(
@@ -75,7 +76,7 @@ Assumes unsigned replies. Report consensus, open tradeoffs, missing reviews.
 
 ## Mode C — 3-round Red-Team council
 
-Either roster; high-stakes architecture, data science, or game design decisions.
+Any roster; high-stakes architecture, data science, or game design decisions.
 
 1. **Blind.** Same brief in parallel: independent approach, assumptions, checks.
 2. **Anonymous Cross-Critique + hybrid.** Relay proposals as in B. Require evidenced critiques and a hybrid merging compatible parts, resolving conflicts, and listing acceptance checks. Plan synthesis upfront; freeze one hybrid without another turn. If none is defensible, close handles, report the gap, stop.

@@ -34,7 +34,7 @@ mode.
 | `hubsonnet` | Sonnet 5.6 via Direct Relay, `high`. Designated studio projects only. |
 
 Hub Opus and Sonnet 5.5 and 5.6 require a designated studio project.
-Direct owner orders and Triplet/Quartet councils cannot override studio scope,
+Direct owner orders and Duplet/Triplet/Quartet councils cannot override studio scope,
 Direct Relay, `deny_hub` or quota checks.
 Each Opus worker runs in a single thread without subagents or nested
 workflows. Launch larger batches in waves of four or five. Count all active Opus
@@ -59,14 +59,15 @@ must be freshly verified below 70%. Set `persistent_deadline_seconds` to 600–2
 Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
 
-### Triplet & Quartet councils (owner decisions, 2026-12-13 / 2026-12-14 / 2026-12-18)
+### Triplet & Quartet councils (owner decisions, 2026-12-13 / 2026-12-14 / 2026-12-18 / 2026-12-30)
 
+- **Duplet (2 distinct families — Opus + Astra):** `hubastra` (GPT-6.3 Astra) + Claude Opus 5.6 leg (`hubopus` via Direct Relay in designated studio projects, or an admitted dedicated Claude Opus 5.6 profile configured in private `<overlay-context>`).
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + Claude Opus 5.6 leg (`hubopus` via Direct Relay in designated studio projects, or an admitted dedicated Claude Opus 5.6 profile configured in private `<overlay-context>`) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + Claude Opus 5.6 leg + `hubneon` + `hubgrok`.
 - **No family duplication:** use at most one Gemini in any council, across all variants and routes.
-- Do not restrict Triplet/Quartet councils solely to designated studio projects when an isolated/dedicated Claude Opus 5.6 profile is admitted in `<overlay-context>`. `hubopus`/`hubsonnet` themselves remain limited to designated studio projects, Direct Relay, `deny_hub` and quota checks. Report any blocker when no admitted Claude Opus 5.6 route is available, or for disabled Direct Relay, `deny_hub` or quota.
-- **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
-  - **Mode C (3-round Red-Team council)** is the default whenever a Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Adversaries review the frozen hybrid and report coverage and all new evidenced defects with severity. Return exactly `NO_NEW_DEFECTS_FOUND` only with full coverage and no defects. Report any gaps instead. The coordinator prioritizes findings. Stop after round three.
+- Do not restrict Duplet/Triplet/Quartet councils solely to designated studio projects when an isolated/dedicated Claude Opus 5.6 profile is admitted in `<overlay-context>`. `hubopus`/`hubsonnet` themselves remain limited to designated studio projects, Direct Relay, `deny_hub` and quota checks. Report any blocker when no admitted Claude Opus 5.6 route is available, or for disabled Direct Relay, `deny_hub` or quota.
+- **Standard runner (`owner decision, 2026-12-14`):** run all Duplet, Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
+  - **Mode C (3-round Red-Team council)** is the default whenever a Duplet, Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Adversaries review the frozen hybrid and report coverage and all new evidenced defects with severity. Return exactly `NO_NEW_DEFECTS_FOUND` only with full coverage and no defects. Report any gaps instead. The coordinator prioritizes findings. Stop after round three.
   - **Mode A (1 round, blind)** when asked for blind review or independent parallel coverage of different files, modules or areas.
   - **Mode B (2 rounds, Blind → Anonymous Cross-Critique)** only for simple, quick choices. Stop after the anonymous critique.
   - Do not run 3–5-round free-form chats.
