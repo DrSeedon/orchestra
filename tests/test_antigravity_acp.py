@@ -1066,3 +1066,116 @@ async def test_native_schedule_excluded_before_auto_approval(stand, monkeypatch,
     params = next(row["params"] for row in stand.trace() if row["method"] == method)
     assert params["_meta"]["antigravity"]["disabledTools"] == ["schedule"]
     assert params["mcpServers"]
+
+
+async def _catalog_peer(stand, monkeypatch, publish_on, *, fresh=False):
+    from app import db
+    from app.native_requests import bind_session
+
+    db.init_db()
+    monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "0")
+    backend = stand.backend(resume=None if fresh else "existing-session")
+    backend.app_session_id = "managed-app"
+    await backend.connect()
+    owner = backend._owner
+    if not fresh:
+        bind_session(owner, backend.session_id, backend.app_session_id)
+    await owner.start()
+    owner._native_mcp_catalog = True
+    owner.mcp_ready_timeout = 0
+    write = owner._write
+    mounts = []
+
+    async def publish_at_resume(message, **kwargs):
+        if message["method"] in {"session/new", "session/resume"}:
+            server, = message["params"]["mcpServers"]
+            mounts.append(server)
+            if len(mounts) != publish_on:
+                # The normal fake binary always publishes. ACK a missed preload here.
+                kwargs["on_started"]()
+                owner._pending[message["id"]].set_result({
+                    "sessionId": backend.session_id or "fresh-session",
+                    "models": {"currentModelId": backend.model, "availableModels": [{"modelId": backend.model}]},
+                })
+                return
+        await write(message, **kwargs)
+
+    monkeypatch.setattr(owner, "_write", publish_at_resume)
+    return backend, mounts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_on", [3, None])
+async def test_mcp_startup_registration_before_dispatch(stand, monkeypatch, publish_on, caplog):
+    monkeypatch.setattr(agy, "MCP_STARTUP_BACKOFF", (0, 0, 0), raising=False)
+    backend, mounts = await _catalog_peer(stand, monkeypatch, publish_on)
+    before, settled = AsyncMock(), AsyncMock()
+    await backend.send(owner_message("one"), before_submit=before)
+    backend.on_submission_settled(settled)
+    events = [event async for event in backend.events()]
+    resumes = publish_on or 4
+    success = bool(publish_on)
+    assert len(mounts) == resumes
+    assert all(server == mounts[0] for server in mounts)
+    assert all(entry["name"] != "ORCHESTRA_ACP_REFRESH" for entry in mounts[0]["env"])
+    assert sum(row["method"] == "session/prompt" for row in stand.trace()) == int(success)
+    assert before.await_count == int(success)
+    settled.assert_awaited_once_with(success)
+    assert sum(event.type == "error" for event in events) == int(not success)
+    assert sum(event.type == "turn_end" for event in events) == 1
+    assert end(events).metadata["ok"] is success
+    logs = [r.message for r in caplog.records if "had_witness=" in r.message]
+    assert len(logs) == resumes - int(success)
+    for count, line in enumerate(logs, 1):
+        assert f"attempt={count} " in line and "wait_s=" in line and "had_witness=False" in line
+        assert f"sid_hash={acp._sid_hash(backend.session_id)}" in line
+        assert backend.session_id not in line and str(stand.home) not in line
+
+
+@pytest.mark.asyncio
+async def test_mcp_startup_fresh_session_keeps_instructions(stand, monkeypatch):
+    monkeypatch.setattr(agy, "MCP_STARTUP_BACKOFF", (0, 0, 0), raising=False)
+    backend, mounts = await _catalog_peer(stand, monkeypatch, 2, fresh=True)
+    assert end(await turn(backend, "one")).metadata["ok"]
+    assert len(mounts) == 2
+    prompt, = [row for row in stand.trace() if row["method"] == "prompt_start"]
+    assert "synthetic role" in prompt["role"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["interrupt", "cancel", "detach"])
+async def test_mcp_startup_cancel_backoff(stand, monkeypatch, cancel):
+    monkeypatch.setattr(agy, "MCP_STARTUP_BACKOFF", (30, 30, 30), raising=False)
+    backend, mounts = await _catalog_peer(stand, monkeypatch, None)
+    finished = asyncio.Event()
+    run_attempt = backend._run_attempt
+
+    async def observe(*args, **kwargs):
+        result = await run_attempt(*args, **kwargs)
+        finished.set()
+        return result
+
+    monkeypatch.setattr(backend, "_run_attempt", observe)
+    before, settled = AsyncMock(), AsyncMock()
+    await backend.send(owner_message("one"), before_submit=before)
+    backend.on_submission_settled(settled)
+    await asyncio.wait_for(finished.wait(), 3)
+    owner = backend._owner
+    assert not owner.session_lock(backend.session_id).locked()
+    assert not owner.listeners and not owner.permission_handlers
+    assert not owner.active_orchestra_mcp_sessions and not owner.active_turn_count
+    assert not backend._submission.done()
+    if cancel == "detach":
+        assert not await backend.detach()  # No running step to reattach.
+        assert backend._task.done()
+    elif cancel == "cancel":
+        backend._task.cancel()
+    else:
+        assert await backend.interrupt()
+    await asyncio.wait_for(backend._task, 1)
+    events = [event async for event in backend.events()]
+    assert [event.type for event in events] == ["turn_end"]
+    assert end(events).metadata["stop_reason"] == "interrupt"
+    assert len(mounts) == 1 and not any(r["method"] == "session/prompt" for r in stand.trace())
+    before.assert_not_awaited()
+    settled.assert_awaited_once_with(False)

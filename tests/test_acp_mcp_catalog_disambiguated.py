@@ -82,7 +82,8 @@ def test_symlinks_are_never_evidence(tmp_path, name, link):
 
 
 @pytest.mark.asyncio
-async def test_preload_timeout_refreshes_once_and_reuses_witness(tmp_path, monkeypatch):
+@pytest.mark.parametrize("drift", [False, True])
+async def test_mcp_startup_refreshes_only_drift_and_reuses_witness(tmp_path, monkeypatch, drift):
     monkeypatch.setattr("app.native_requests.profile_epoch", lambda home: "offline")
     owner = acp.AcpProfile(tmp_path)
     owner.mcp_ready_timeout = 0  # Both successful prompts must pass on the first scan.
@@ -104,6 +105,11 @@ async def test_preload_timeout_refreshes_once_and_reuses_witness(tmp_path, monke
             mounted, = message["params"]["mcpServers"]
             if len(writes) == 1:
                 assert mounted == server
+                if drift:
+                    publish(tmp_path, SERVER, tool="search_logs")
+            elif not drift:
+                assert mounted == server
+                publish(tmp_path, MOUNT)
             else:
                 refresh, = mounted["env"]
                 assert refresh["name"] == "ORCHESTRA_ACP_REFRESH"
@@ -117,6 +123,14 @@ async def test_preload_timeout_refreshes_once_and_reuses_witness(tmp_path, monke
     owner._write = write
     await owner.request("session/resume", setup)
     owner.mux_config_hashes[sid] = b"prepared"
+    if drift:
+        previous = owner._mcp_catalogs[sid]
+        assert previous.published()
+        owner._note_prompt_activity(sid, "session/update", {"update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "id", "status": "failed",
+            **unknown(SERVER, "search_logs"),
+        }})
+        assert previous.stale
     with pytest.raises(acp.AcpMcpNotReady, match="catalog unavailable"):
         await owner.request("session/prompt", prompt)
     assert owner._mcp_catalogs[sid].stale

@@ -58,9 +58,10 @@ async def notify(row, *, still_pending) -> str | None:
     payload = {
         "kind": "handoff_failed", "event_id": f"handoff-failed:{key}",
         "chat_id": row["reply_chat_id"], "sender": row["target_name"] or "orchestra",
-        "message": ("The request could not be submitted."
+        "message": ("Не удалось передать запрос агенту: он не начал его выполнять. Попробуйте отправить запрос ещё раз."
                     if row["state"] == "FAILED_BEFORE_SUBMIT"
-                    else "The turn ended unexpectedly before a reply was sent."),
+                    else "Агент получил запрос, но работа прервалась до отправки ответа. "
+                         "Часть действий могла выполниться — проверьте результат, прежде чем повторять запрос."),
     }
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5) as client:
         for attempt, delay in enumerate((0, *BACKOFF), 1):

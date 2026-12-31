@@ -363,3 +363,27 @@ def test_no_bot_imports():
                        else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
             for module in modules:
                 assert not {"kesha_bot", "kesha_tg_bot", "kesha-bot", "kesha-tg-bot"}.intersection(module.split("."))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state,message", [
+    ("FAILED_BEFORE_SUBMIT", "Не удалось передать запрос агенту: он не начал его выполнять. "
+                             "Попробуйте отправить запрос ещё раз."),
+    ("SUBMITTED", "Агент получил запрос, но работа прервалась до отправки ответа. "
+                  "Часть действий могла выполниться — проверьте результат, прежде чем повторять запрос."),
+], ids=["before", "after"])
+async def test_handoff_failure_message(monkeypatch, posts, state, message):
+    from unittest.mock import AsyncMock
+    from app import kesha_handoff_callback as callback
+
+    monkeypatch.setenv(FLAG, "true")
+    monkeypatch.setenv("KESHA_INBOX_TOKEN", "offline")
+    row = dict(delivery_id="request", reply_chat_id=17, target_name="worker",
+               state=state, error_json="private provider error /private/path")
+    for ok, expected in [(1, "dead"), (True, "failed_notified")]:
+        posts[1].append(httpx.Response(200, json={"ok": ok}))
+        assert await callback.notify(row, still_pending=AsyncMock(return_value=True)) == expected
+        assert json.loads(posts[0][-1].content) == dict(
+            kind="handoff_failed", event_id="handoff-failed:request",
+            chat_id=17, sender="worker", message=message,
+        )

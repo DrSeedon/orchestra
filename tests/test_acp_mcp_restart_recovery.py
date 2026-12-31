@@ -197,3 +197,12 @@ assert "app.mcp_skills" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code], check=True,
                    env={"ORCHESTRA_ROLE": "orchestrator", "ORCHESTRA_MCP_COMPACT": "1"}, timeout=30)
+
+
+@pytest.mark.asyncio
+async def test_mcp_startup_timeout_default_and_override(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.native_requests.profile_epoch", lambda home: "offline")
+    monkeypatch.delenv("ANTIGRAVITY_MCP_READY_TIMEOUT", raising=False)
+    assert acp.AcpProfile(tmp_path).mcp_ready_timeout == 3.0
+    monkeypatch.setenv("ANTIGRAVITY_MCP_READY_TIMEOUT", "0.125")
+    assert acp.AcpProfile(tmp_path).mcp_ready_timeout == 0.125

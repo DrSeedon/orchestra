@@ -255,6 +255,7 @@ class _McpCatalog:
         self.before = {path: stamp for path, stamp, _ in self._schemas()}
         self.witness = None
         self.stale = False
+        self.attempt = 1
 
     @staticmethod
     @contextmanager
@@ -780,7 +781,7 @@ def auto_approve_enabled() -> bool:
 
 class AcpProfile:
     request_timeout = 20.0
-    mcp_ready_timeout = 45.0
+    mcp_ready_timeout = 3.0
     prompt_cancel_timeout = 2.5
 
     def __init__(self, home: Path, *, relay_spec: dict | None = None, account_id: str | None = None):
@@ -802,6 +803,7 @@ class AcpProfile:
         self.mux_leases = _ProjectLeases(self) if self.isolated_project else {}
         self.mux_config_hashes = {}
         self._native_mcp_catalog = True  # Require discovery until the peer identifies itself.
+        self.mcp_ready_timeout = _timeout_seconds("ANTIGRAVITY_MCP_READY_TIMEOUT", self.mcp_ready_timeout)
         self._mcp_catalogs: dict[str, _McpCatalog] = {}
         self.mux_idle_tasks = {}
         self.orchestra_mcp_revision = None
@@ -1550,9 +1552,11 @@ class AcpProfile:
                         and "--require-active-acp-turn" in server.get("args", ())):
                     catalog = await asyncio.to_thread(_McpCatalog, self.home, name)
                     previous = self._mcp_catalogs.get(params.get("sessionId"))
-                    if previous is not None and previous.stale:
-                        # An identical resume can reuse a failed native mount.
-                        # Refresh only that descriptor, preserving its grant and name.
+                    if previous is not None and previous.stale and previous.witness is None:
+                        # A missed preload has no live mount to invalidate.
+                        catalog.attempt = previous.attempt + 1
+                    elif previous is not None and previous.stale and previous.witness is not None:
+                        # Force replacement only for a previously published mount.
                         servers = list(params["mcpServers"])
                         refresh = {"name": "ORCHESTRA_ACP_REFRESH", "value": uuid.uuid4().hex}
                         servers[index] = {**server, "env": [*server.get("env", ()), refresh]}
@@ -1622,17 +1626,23 @@ class AcpProfile:
             # Wait outside the shared setup and write locks. Sibling sessions
             # and cancellation must remain usable while discovery is pending.
             if prompt and (catalog := self._mcp_catalogs.get(sid)) is not None:
-                deadline = self.loop.time() + self.mcp_ready_timeout
+                wait_started = self.loop.time()
+                deadline = wait_started + self.mcp_ready_timeout
                 while not await asyncio.to_thread(catalog.published):
                     if self.failure or generation != self.transport_generation:
                         raise self._transport_error()
                     if self._mcp_catalogs.get(sid) is not catalog:
                         raise AcpMcpNotReady("Orchestra MCP registration changed before prompt submission")
                     if catalog.stale or catalog.witness or self.loop.time() >= deadline:
+                        logger.warning(
+                            "ACP MCP catalog unavailable sid_hash=%s attempt=%d wait_s=%.3f had_witness=%s",
+                            _sid_hash(sid), catalog.attempt, self.loop.time() - wait_started,
+                            catalog.witness is not None,
+                        )
                         catalog.stale = True
                         self.mux_config_hashes.pop(sid, None)
                         raise AcpMcpNotReady("Orchestra MCP catalog unavailable before prompt submission")
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(min(0.1, deadline - self.loop.time()))
             # Pace only prompt writes. Cancellation, client responses and setup RPCs
             # can still write while a prompt waits for its start time.
             async with (self._prompt_start_lock if start_interval else nullcontext()):

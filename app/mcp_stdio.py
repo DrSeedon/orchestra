@@ -17,16 +17,18 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
+
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, Resource, TextContent
@@ -664,7 +666,14 @@ class OrchestraMCP(FastMCP):
         )
 
 
-class _LoopbackTransport(httpx.AsyncBaseTransport):
+def _httpx():
+    module = globals().get("httpx")
+    if module is None:
+        import httpx as module
+    return module
+
+
+class _LoopbackTransport(AbstractAsyncContextManager):
     """Clients borrow this adapter. Only the MCP lifespan closes its pool."""
 
     def __init__(self, base_url: str):
@@ -674,8 +683,16 @@ class _LoopbackTransport(httpx.AsyncBaseTransport):
         self.pool: httpx.AsyncHTTPTransport | None = None
         self.closed = False
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def __aexit__(self, *exc):
+        await self.aclose()
+
+    async def aclose(self):
+        # A per-request client only borrows this transport.
+        pass
+
+    async def handle_async_request(self, request: "httpx.Request") -> "httpx.Response":
         if self.pool is None:
+            httpx = _httpx()
             self.pool = httpx.AsyncHTTPTransport(
                 trust_env=False,
                 limits=httpx.Limits(max_connections=16, max_keepalive_connections=4, keepalive_expiry=5),
@@ -735,6 +752,8 @@ async def skill_search(query: str = "") -> list[dict[str, str]]:
 
 
 def __getattr__(name: str):
+    if name == "httpx":
+        return _httpx()
     # Preserve the module attribute used by embedded skill consumers.
     if name == "mcp_skills":
         from app import mcp_skills
@@ -906,7 +925,7 @@ def _safe_response_text(value: str) -> str:
 def _response_error(
     method: str,
     path: str,
-    response: httpx.Response,
+    response: "httpx.Response",
     payload: Any,
     request_id: str,
 ) -> ApiToolError:
@@ -997,9 +1016,10 @@ def _response_error(
 def _transport_error(
     method: str,
     path: str,
-    exc: httpx.RequestError,
+    exc: "httpx.RequestError",
     request_id: str,
 ) -> ApiToolError:
+    httpx = _httpx()
     connect_failure = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
     no_request_sent = connect_failure or isinstance(exc, httpx.PoolTimeout)
     timeout = isinstance(exc, httpx.TimeoutException)
@@ -1028,15 +1048,7 @@ _ATTEMPT_CONNECT_TIMEOUT_S = 5.0
 _GUARD_LOOKUP_TIMEOUT_S = 0.5
 CLIENT_DEADLINE_HEADER = "X-Orchestra-Client-Deadline"
 
-_PRE_SEND_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
-_KEYED_POST_SEND_RETRY_ERRORS = (
-    httpx.ReadError,
-    httpx.RemoteProtocolError,
-    httpx.WriteError,
-    httpx.CloseError,
-)
 _VERIFICATION_PATH = "/api/task-verifications"
-_VERIFICATION_DISCONNECTS = (*_KEYED_POST_SEND_RETRY_ERRORS, httpx.ReadTimeout, httpx.WriteTimeout)
 _TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 _CLASS2_SEND_RE = re.compile(r"^/api/sessions/[^/]+/send$")
 _CLASS2_INITIAL_DELIVERY_RE = re.compile(
@@ -1136,21 +1148,27 @@ def _is_client_deadline_expired_504(status_code: int, payload: Any) -> bool:
     return code == "client_deadline_expired" and retryable is False
 
 
+def _keyed_post_send_retry_errors():
+    httpx = _httpx()
+    return httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError, httpx.CloseError
+
+
 def _should_retry_transport_error(
     method: str,
-    exc: httpx.RequestError,
+    exc: "httpx.RequestError",
     *,
     is_keyed: bool,
 ) -> bool:
     # Class 1: proven pre-send transport error (safe for every method).
-    if isinstance(exc, _PRE_SEND_ERRORS):
+    httpx = _httpx()
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
         return True
     # Class 1: pure GET reads may retry transient transport failures.
     if method == "GET":
         return True
     # Class 2: keyed mutations may retry post-send disconnect/protocol resets
     # with the identical key and payload (never blind ReadTimeout).
-    if is_keyed and isinstance(exc, _KEYED_POST_SEND_RETRY_ERRORS):
+    if is_keyed and isinstance(exc, _keyed_post_send_retry_errors()):
         return True
     # Class 3: unkeyed / multi-effect mutations never auto-retry after bytes leave.
     return False
@@ -1182,11 +1200,12 @@ def _should_retry_http_response(
 
 
 def _build_attempt_timeout(
-    base_timeout: int | float | httpx.Timeout,
+    base_timeout: "int | float | httpx.Timeout",
     *,
     attempt: int,
     remaining_budget_s: float | None,
-) -> httpx.Timeout:
+) -> "httpx.Timeout":
+    httpx = _httpx()
     if isinstance(base_timeout, httpx.Timeout):
         connect = base_timeout.connect
         read = base_timeout.read
@@ -1214,6 +1233,7 @@ def _retry_backoff_delay_s(attempt_index: int, remaining_s: float) -> float:
 
 
 async def _api(method: str, path: str, *, retry_on_restart: bool = True, **kwargs) -> dict | list | None:
+    httpx = _httpx()
     # New client per call: avoids shared state across tool invocations in the same MCP session
     method = method.upper()
     request_id = str(kwargs.pop("request_id", "") or uuid.uuid4().hex)
@@ -4053,10 +4073,12 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
 async def _post_verification(payload: dict):
     # Receipt replay is specific to the current assignment and clean commit.
     # Keep this recovery separate from the generic keyed mutation retry loop.
+    httpx = _httpx()
+    disconnects = (*_keyed_post_send_retry_errors(), httpx.ReadTimeout, httpx.WriteTimeout)
     for attempt in range(2):
         try:
             return await _api("POST", _VERIFICATION_PATH, json=payload)
-        except _VERIFICATION_DISCONNECTS as exc:
+        except disconnects as exc:
             error = _transport_error("POST", _VERIFICATION_PATH, exc, uuid.uuid4().hex)
         except ApiToolError as exc:
             if exc.status is not None or exc.code not in {"transport_timeout", "transport_error", "connect_error"}:

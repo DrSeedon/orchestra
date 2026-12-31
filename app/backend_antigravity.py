@@ -50,6 +50,10 @@ logger = logging.getLogger(__name__)
 #: hits `ACP setup request timed out` (strictly `submission=none`; never quota/429).
 _SETUP_TIMEOUT_RETRY_DELAY_S = 1.5
 
+MAX_MCP_STARTUP_ATTEMPTS = 4
+MCP_STARTUP_BUDGET_S = 60.0
+MCP_STARTUP_BACKOFF = (1.0, 3.0, 6.0)
+
 # Distinct from every ordinary MCP digest, including an empty server list.
 _COMPACT_ACK_CONFIG = b"compact-ack"
 
@@ -1521,6 +1525,31 @@ def _frame_payload_hash(update: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+class _TurnStartup:
+    """Recovery state shared by attempts for one logical delivery."""
+
+    def __init__(self):
+        self.deadline = asyncio.get_running_loop().time() + MCP_STARTUP_BUDGET_S
+        self.timeout = asyncio.timeout(None)
+        self.mcp_attempt = 0
+        self.oauth_retries = 0
+        self.fresh_context = ""
+
+    @property
+    def delay(self):
+        return MCP_STARTUP_BACKOFF[min(self.mcp_attempt, len(MCP_STARTUP_BACKOFF) - 1)]
+
+    def can_retry_mcp(self):
+        return (self.mcp_attempt + 1 < MAX_MCP_STARTUP_ATTEMPTS
+                and asyncio.get_running_loop().time() + self.delay < self.deadline)
+
+    def begin_dispatch(self):
+        if self.timeout.when() is not None:
+            if self.timeout.expired() or asyncio.get_running_loop().time() >= self.deadline:
+                raise AcpMcpNotReady("Orchestra MCP startup budget exhausted")
+            self.timeout.reschedule(None)
+
+
 class AntigravityBackend:
     foreground_capabilities = {
         "wire_version":1,"permissions":"native offered options","questions":"interaction_* single choice only",
@@ -1576,6 +1605,7 @@ class AntigravityBackend:
         self._task = None
         self._queue = asyncio.Queue()
         self._interrupted = False
+        self._in_mcp_backoff = False
         self._secrets = sorted({str(value) for cfg in self.mcp_servers.values()
                                 for key, value in cfg.get("env", {}).items()
                                 if value and re.search(r"TOKEN|SECRET|PASSWORD|KEY|COOKIE|AUTH|DSN", key, re.I)},
@@ -2952,14 +2982,41 @@ class AntigravityBackend:
             "future": self._submission, "origin": origin,
         }]
         self._quota_turn = _QuotaTurn(self._quota_model if not self._relay_spec and self._mux is None else None)
+        startup = _TurnStartup()
         try:
-            for attempt in range(2):
-                batch = await self._run_attempt(
-                    message, explicit=explicit, event_id=event_id, origin=origin,
-                    initial_batch=batch, retry=bool(attempt),
-                )
-                if batch is None:
-                    break
+            async with startup.timeout:
+                while True:
+                    retry = await self._run_attempt(
+                        message, explicit=explicit, event_id=event_id, origin=origin,
+                        initial_batch=batch, startup=startup,
+                    )
+                    if retry is None:
+                        break
+                    batch, relay_failure = retry
+                    if relay_failure:
+                        startup.oauth_retries += 1
+                    else:
+                        # Include lease acquisition and catalog discovery in the
+                        # remaining budget, never inference or delivery callbacks.
+                        startup.timeout.reschedule(startup.deadline)
+                        self._in_mcp_backoff = True
+                        try:
+                            await asyncio.sleep(startup.delay)
+                        finally:
+                            self._in_mcp_backoff = False
+                        startup.mcp_attempt += 1
+                    if self._interrupted or self._detached:
+                        raise asyncio.CancelledError
+        except TimeoutError:
+            if not startup.timeout.expired():
+                raise
+            if self._mux is not None:
+                await self._disconnect_mux()
+            error = AcpMcpNotReady("Orchestra MCP startup timed out before prompt submission")
+            self._settle_submission(error)
+            self._fail_pending_steers(error)
+            self._queue.put_nowait(AgentEvent("error", "Antigravity ACP failure: " + str(error)))
+            self._queue.put_nowait(self._end(error="protocol", context=self._context))
         except asyncio.CancelledError:
             # Cancellation while retiring a poisoned generation is outside the
             # prompt cancellation handler. Never start the replacement turn.
@@ -2975,7 +3032,7 @@ class AntigravityBackend:
             self._stream_finished = True
             self._queue.put_nowait(None)
 
-    async def _run_attempt(self, message, *, explicit, event_id, origin, initial_batch, retry):
+    async def _run_attempt(self, message, *, explicit, event_id, origin, initial_batch, startup):
         from app.provider_safety import (
             parse_antigravity_quota_cooldown,
             record_provider_activity,
@@ -3001,6 +3058,7 @@ class AntigravityBackend:
         step_index = 0
         batch_ref = initial_batch
         batch_started = False
+        dispatch_authorization_started = False
         try:
             cooldown = self._active_cooldown()
             if cooldown is not None:
@@ -3026,7 +3084,9 @@ class AntigravityBackend:
                 held_session_lock = cand_lock
                 owns_session_lock = True
             recovering = not external and self.session_id in self._owner.uncertain_sessions
-            fresh_context = ""
+            # A new session can miss its very first preload. Its retry uses
+            # resume, but there are no role instructions in the transcript yet.
+            role_pending = startup.mcp_attempt > 0 and not self._instructions_sent
             # V-1324: every input here already passed ensure_interactive_input (user, verified
             # child/peer/bg/restart), so any of them may recover a quarantined session.
             if recovering:
@@ -3064,7 +3124,7 @@ class AntigravityBackend:
                             # V-1324: every input here already passed ensure_interactive_input
                             # (user, verified child/peer/bg/restart), so any verified turn may
                             # self-recover a quarantined session into a fresh native session.
-                            fresh_context = self._recovery_context(message, event_id)
+                            startup.fresh_context = self._recovery_context(message, event_id)
                             await self._prepare_mux(new=True)
                         elif "ACP mux is unavailable" in str(exc):
                             # Seamless 1-shot retry before any prompt is written (e.g. during a brief mux restart).
@@ -3152,7 +3212,7 @@ class AntigravityBackend:
                                                 self._secrets.append(mcp_token)
                                                 params["mcpServers"] = self._acp_mcp_servers(mcp_token, replacement=credential.replacement)
                                                 config_hash = mcp_config_hash(cwd, params["mcpServers"], revision=revision)
-                                            fresh_context = self._recovery_context(message, event_id)
+                                            startup.fresh_context = self._recovery_context(message, event_id)
                                             if owns_session_lock and held_session_lock is not None:
                                                 held_session_lock.release()
                                                 owns_session_lock = False
@@ -3227,7 +3287,7 @@ class AntigravityBackend:
                     mcp_server_name = self._orchestra_mcp_name(
                         mcp_token, replacement=credential.replacement,
                     ) if has_orchestra_mcp else None
-                if self._compact_role_pending:
+                if self._compact_role_pending or role_pending:
                     self._instructions_sent = False
                 if self._steer_event is None:
                     self._steer_event = asyncio.Event()
@@ -3260,8 +3320,8 @@ class AntigravityBackend:
                             uploads_dir = Path(__file__).resolve().parent.parent / "data" / "uploads"
                             blocks.extend(build_inline_audio_blocks(step_text, uploads_dir))
                         if step_index == 0 and not compact_ack:
-                            if fresh_context:
-                                blocks.insert(0, {"type": "text", "text": fresh_context})
+                            if startup.fresh_context:
+                                blocks.insert(0, {"type": "text", "text": startup.fresh_context})
                             if not self._instructions_sent:
                                 cwd = Path(self.cwd).resolve()
                                 blocks.insert(0, {"type": "text", "text": (
@@ -3307,7 +3367,10 @@ class AntigravityBackend:
                         batch_written = loop.create_future()
 
                         async def _batch_before_write(items=batch_ref):
-                            nonlocal batch_started
+                            nonlocal batch_started, dispatch_authorization_started
+                            startup.begin_dispatch()
+                            # The first callback can commit even if a later one fails.
+                            dispatch_authorization_started = True
                             for item in items:
                                 cb = item.get("before_submit")
                                 if cb is not None:
@@ -3338,7 +3401,7 @@ class AntigravityBackend:
                                         pass
 
                         # The mux ledger keys steps by app session and step ID, across generations.
-                        step_id = f"{self._turn_id}:{step_index + int(retry)}"
+                        step_id = f"{self._turn_id}:{step_index + startup.mcp_attempt + startup.oauth_retries}"
                         if external:
                             self._has_db_session = await asyncio.to_thread(self._refresh_has_db_session)
                             self._active_step_id = step_id
@@ -3386,7 +3449,7 @@ class AntigravityBackend:
                             if after_soft_cancel:
                                 self._report_undelivered(result)
                         except asyncio.CancelledError:
-                            if self._detached:
+                            if self._detached or startup.timeout.expired():
                                 self._accepting_steer = False
                                 if not prompt_task.done():
                                     prompt_task.cancel()
@@ -3527,6 +3590,8 @@ class AntigravityBackend:
                     await self.ack_committed_step()
         except asyncio.CancelledError:
             self._accepting_steer = False
+            if startup.timeout.expired():
+                raise
             if self._detached:
                 return
             cancel_err = self._submission_cancelled(AcpError("ACP submission cancelled"))
@@ -3572,22 +3637,33 @@ class AntigravityBackend:
             relay_failure = self._relay_rejection(exc)
             if relay_failure and not external:
                 await self._owner.recycle_relay_oauth(exc.generation)
-            # A compact ACK must never replay after its one-shot admission callback.
-            if (not compact_ack and (relay_failure or self._mcp_rejection(exc))
-                    and not retry and not step_index and not self._interrupted
+            # Only a definitive OAuth rejection can recover an acknowledged
+            # write. MCP recovery is restricted to a wholly unclaimed batch.
+            retry_oauth = relay_failure and not startup.oauth_retries and (
+                (not dispatch_authorization_started and (not external or exc.submission == "none"))
+                or (batch_started and batch_written.done() and (not external or exc.submission == "written"))
+            )
+            retry_mcp = (
+                self._mcp_rejection(exc) and not dispatch_authorization_started and not batch_started
+                and startup.can_retry_mcp()
+                and all(item.get("future") is None or not item["future"].done() for item in batch_ref)
+            )
+            if (not compact_ack and (retry_oauth or retry_mcp)
+                    and not step_index and not self._interrupted
                     and not self._detached and not self._assistant_reply
                     and not self._turn_thinking_chars and not self._turn_tool_calls and not self._tools.states):
                 if external:
                     if self._active_step_id:
                         await self.ack_committed_step(self._active_step_id, self._last_seen_seq)
                     await self._disconnect_mux()
-                # Submission hooks own durable delivery transitions. Never fire them
-                # twice for a confirmed write, even if a steer joined the batch.
-                return [
-                    {**item, "before_submit": None, "on_submitted": None}
-                    if item.get("future") is not None and item["future"].done() else item
-                    for item in batch_ref
-                ]
+                if retry_oauth:
+                    # Preserve one delivery acknowledgement across relay recycling.
+                    batch_ref = [
+                        {**item, "before_submit": None, "on_submitted": None}
+                        if item.get("future") is not None and item["future"].done() else item
+                        for item in batch_ref
+                    ]
+                return batch_ref, relay_failure
             # Only a lease that carried an authorized write can still be worth keeping.
             if external and (self._mux_lease is None or not batch_started
                              or isinstance(exc, (MuxRefused, MuxConnectionLost))):
@@ -3789,6 +3865,10 @@ class AntigravityBackend:
         """Detach client transport cleanly WITHOUT cancelling the running StepRun on the mux."""
         if self._detached:
             return True
+        if self._in_mcp_backoff:
+            # There is no remote step to retain. Stop the pending local retry.
+            await self.interrupt()
+            return False
         if not self.survives_restart(target="web"):
             return False
         from app.session_state import DeliveryDeferred

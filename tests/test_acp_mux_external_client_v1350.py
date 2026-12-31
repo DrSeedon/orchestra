@@ -21,7 +21,7 @@ from app.acp_mux_client import AcpMuxClient, MuxRefused, MuxTurnEnd
 from tests.test_acp_mux_v2_daemon_v1349 import (
     MODEL, OTHER_MODEL, UPDATES, connect, listener, short_path, vendor,
 )
-from tests.test_antigravity_acp import stand
+from tests.test_antigravity_acp import owner_message, stand
 
 BLOCKS = [{"type": "text", "text": "hello"}]
 
@@ -664,3 +664,109 @@ async def test_mux_reattaches_same_config_and_persisted_credential(vendor):
     created, restarted = registrations
     assert created == restarted and len(created) == 1
     assert {item["name"]: item["value"] for item in created[0]["env"]}[ACP_MCP_TOKEN_ENV] == initial["mcpGrantToken"]
+
+
+def _startup_mux(stand, monkeypatch, outcomes):
+    from app import backend_antigravity as agy
+
+    monkeypatch.setattr(agy, "MCP_STARTUP_BACKOFF", (0, 0, 0), raising=False)
+    backend = stand.backend(resume="existing-session")
+    steps, prompts = [], []
+    mux = AcpMuxClient(stand.home)
+
+    async def prepare(**kwargs):
+        backend._mux_lease = {"sessionId": backend.session_id}
+
+    async def prompt_turn(*, step_id, before_write, on_submitted, **kwargs):
+        steps.append(step_id)
+        outcome = outcomes.pop(0)
+        if outcome in ("authorized", "submitted"):
+            await before_write()
+            if outcome == "submitted":
+                prompts.append(step_id)
+                on_submitted()
+        elif outcome == "output":
+            yield {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial"}}
+        elif outcome == "success":
+            await before_write()
+            prompts.append(step_id)
+            on_submitted()
+            yield MuxTurnEnd({"stopReason": "end_turn"})
+            return
+        if outcome == "oauth":
+            raise MuxRefused({"code": "relay_oauth", "submission": "none"})
+        error = {"code": "relay_oauth" if outcome.startswith("oauth_") else "mcp_stale"}
+        outcome = outcome.removeprefix("oauth_")
+        if outcome != "missing":
+            error["submission"] = "none" if outcome in ("authorized", "output", "submitted") else outcome
+        raise MuxRefused(error)
+
+    backend._mux = mux
+    monkeypatch.setattr(backend, "_prepare_mux", prepare)
+    monkeypatch.setattr(mux, "prompt_turn", prompt_turn)
+    return backend, steps, prompts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcomes,expected", [
+    (["none", "none", "success"], True),
+    (["none", "oauth", "none", "none", "success"], True),
+    (["none", "oauth", "none", "oauth"], False),
+])
+async def test_mcp_startup_mux_independent_budgets(stand, monkeypatch, outcomes, expected):
+    backend, steps, prompts = _startup_mux(stand, monkeypatch, list(outcomes))
+    if "oauth" in outcomes:
+        backend._relay_spec = {"gateway_url": "offline"}
+    before, settled = AsyncMock(), AsyncMock()
+    await backend.send(owner_message("one"), before_submit=before)
+    backend.on_submission_settled(settled)
+    events = [event async for event in backend.events()]
+    assert len(set(steps)) == len(steps) == len(outcomes)
+    assert len(prompts) == before.await_count == int(expected)
+    assert sum(e.type == "error" for e in events) == int(not expected)
+    settled.assert_awaited_once_with(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [
+    "possible", "written", "missing", "authorized", "submitted", "partial", "output",
+    "oauth_possible", "oauth_missing", "oauth_written",
+])
+async def test_mcp_startup_mux_no_replay(stand, monkeypatch, mode):
+    first = "authorized" if mode == "partial" else mode
+    backend, steps, prompts = _startup_mux(stand, monkeypatch, [first, "success"])
+    if mode.startswith("oauth_"):
+        backend._relay_spec = {"gateway_url": "offline"}
+    before = AsyncMock()
+    await backend.send(owner_message("one"), before_submit=before)
+    if mode == "partial":
+        second = AsyncMock(side_effect=antigravity_acp.AcpMcpNotReady("late refusal"))
+        await backend.send(owner_message("two"), before_submit=second)
+    events = [event async for event in backend.events()]
+    assert len(steps) == 1 and len(prompts) == int(mode == "submitted")
+    assert before.await_count == int(first in {"authorized", "submitted"})
+    if mode == "partial":
+        second.assert_awaited_once()
+    assert sum(e.type == "error" for e in events) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_startup_budget_covers_retry_setup(stand, monkeypatch):
+    from app import backend_antigravity as agy
+
+    backend, steps, prompts = _startup_mux(stand, monkeypatch, ["none", "success"])
+    monkeypatch.setattr(agy, "MCP_STARTUP_BUDGET_S", 0.1, raising=False)
+    prepare = backend._prepare_mux
+
+    async def slow_retry(**kwargs):
+        if steps:
+            await asyncio.Event().wait()
+        await prepare(**kwargs)
+
+    monkeypatch.setattr(backend, "_prepare_mux", slow_retry)
+    await backend.send(owner_message("one"))
+    async with asyncio.timeout(2):
+        events = [event async for event in backend.events()]
+    assert len(steps) == 1 and not prompts
+    assert sum(e.type == "error" for e in events) == 1
+    assert backend._submission.exception() is not None
