@@ -67,6 +67,7 @@ from app.pipeline import (
     get_role,
     get_worktree_config,
     load_pipeline,
+    require_high_default,
     resolve_effort,
     resolve_role,
     template_path,
@@ -820,6 +821,19 @@ class SessionManager:
 
     # ── Session CRUD ──
 
+    def _spawn_pipeline(self, scope: str, pipeline: str, role: str, parent_name: str,
+                        standalone: bool = False) -> tuple[str, str, bool]:
+        """Resolve the same explicit or inherited pipeline for request and allocation checks."""
+        inherited = self._resolve_pipeline(parent_name, scope) if parent_name and not pipeline else ""
+        active = pipeline or get_active_pipeline(scope, parent_pipeline=inherited)
+        is_orch = self._role_is_orchestrator(active, role)
+        if not standalone and not parent_name and not is_orch:
+            parent_name = self._find_orchestrator_name(scope) or ""
+            if parent_name and not pipeline:
+                active = get_active_pipeline(scope, parent_pipeline=self._resolve_pipeline(parent_name, scope))
+                is_orch = self._role_is_orchestrator(active, role)
+        return active, parent_name, is_orch
+
     async def create_session(self, name: str, scope: str, cwd: str, model: str,
                              system_prompt: str = "", use_worktree: bool = False,
                              repo_path: str | None = None, is_orchestrator: bool = False,
@@ -926,7 +940,8 @@ class SessionManager:
             raise PersistentModeError("persistent_deadline_seconds requires persistent effort")
         if standalone and (parent_name or parent_id):
             raise ValueError("standalone sessions cannot have a parent")
-        if effort_override not in (None, "persistent"):
+        high_alias = effort_override == "high" and not standalone
+        if not high_alias and effort_override not in (None, "persistent"):
             validate_effort_override(model, effort_override, standalone=standalone)
         from app.models import HUB_CLAUDE56_MODELS, claude_profile_for_model, validate_model_reason
 
@@ -976,38 +991,14 @@ class SessionManager:
         if not role:
             role = "orchestrator" if is_orchestrator else "worker"
 
-        # Активный пайплайн: явный аргумент главнее, иначе наследуем от родителя
-        # (или DEFAULT_PIPELINE для корня). parent_name тут — только явно переданный;
-        # для воркеров без parent_name он доразрешается ниже (auto-find).
-        explicit_pipeline = bool(pipeline)
-        parent_pipeline = self._resolve_pipeline(parent_name, scope) if parent_name else ""
-        pipeline = pipeline or get_active_pipeline(scope, parent_pipeline=parent_pipeline)
-
-        # Активный профиль Claude: явный аргумент главнее, иначе наследуем от
-        # родителя (пусто для корня → env процесса). Зеркало логики pipeline.
-        explicit_profile = bool(profile)
+        pipeline, parent_name, is_orch = self._spawn_pipeline(scope, pipeline, role, parent_name, standalone)
         parent_profile = self._resolve_profile(parent_name, scope) if parent_name else ""
         profile = profile or get_active_profile(scope, parent_profile=parent_profile)
-
-        # R1: is_orchestrator из манифеста (kind), fallback на frozenset апстрима.
-        is_orch = self._role_is_orchestrator(pipeline, role)
 
         disabled_tools = parse_disabled_tools(disabled_tools)
 
         # Work areas describe expected edits; separate worktrees may overlap.
         owned_dirs = parse_owned_dirs(owned_dirs)
-
-        if not standalone and not parent_name and not is_orch:
-            parent_name = self._find_orchestrator_name(scope) or ""
-            if parent_name and not explicit_pipeline:
-                # Доразрешили родителя авто-поиском — воркер наследует его пайплайн.
-                parent_pipeline = self._resolve_pipeline(parent_name, scope)
-                pipeline = get_active_pipeline(scope, parent_pipeline=parent_pipeline)
-                is_orch = self._role_is_orchestrator(pipeline, role)
-            if parent_name and not explicit_profile:
-                # Тот же авто-найденный родитель — воркер наследует и его профиль.
-                parent_profile = self._resolve_profile(parent_name, scope)
-                profile = get_active_profile(scope, parent_profile=parent_profile)
 
         prompt_overlay = "\n\n" + system_prompt if system_prompt else ""
         if not is_orch:
@@ -1034,7 +1025,15 @@ class SessionManager:
 
         bt = execution_backend_for_model(model)
         rr = get_role(pipeline, role)
-        effort = effort_override or resolve_effort(getattr(rr, "effort", None), model, bt, at_spawn=True)
+        # Check again under the spawn lock, after resolving any inherited pipeline.
+        # The catalog runtime owns manifest defaults even when Direct Relay changes bt.
+        if high_alias:
+            effort = require_high_default(rr, model)
+            effort_override = None
+        else:
+            effort = effort_override or resolve_effort(
+                getattr(rr, "effort", None), model, bt if standalone else backend_for_model(model), at_spawn=True,
+            )
         persistent = effort == "persistent"
         if persistent:
             require_persistent_worker(model, is_orchestrator=is_orch or is_orchestrator or standalone,

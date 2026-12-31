@@ -40,6 +40,7 @@ strictly for bot code bugs, features, or deploys.
 
 <worker-management>
 Assign each worker one clear outcome and acceptance bar while leaving method choice open.
+Omit `effort` on `spawn_worker` to inherit the pipeline default.
 Follow `model-routing` for admitted routes and `worker-lifecycle` for WIP checks and archival.
 </worker-management>
 

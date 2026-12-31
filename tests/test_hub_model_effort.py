@@ -115,6 +115,7 @@ async def test_legacy_opus_refreshes_only_unpinned_effort(tmp_path, pinned):
     ("hubneon", "max"), ("hubhelium", "xhigh"), ("hubhelium", "max"),
     ("hubastra62", "max"), ("hubsol", "max"), ("astra", "max"), ("opus", "max"),
     ("agy-neon", "xhigh"), ("hubhydrogen", "xhigh"), ("hubastra", "xhigh"),
+    *(("hubastra", level) for level in ("medium", "low", "", "ultra")),
 ])
 async def test_other_overrides_rejected_before_allocation(alias, level, tmp_path, monkeypatch):
     api = AsyncMock()
@@ -138,7 +139,7 @@ async def test_schema_access_and_deadline_guards(tmp_path, monkeypatch):
         enum_vals = effort_prop.get("enum") or next(
             branch["enum"] for branch in effort_prop.get("anyOf", []) if "enum" in branch
         )
-        assert set(enum_vals) == {"max", "xhigh", "persistent"}
+        assert set(enum_vals) == {"high", "max", "xhigh", "persistent"}
         assert "" not in enum_vals
     args = dict(name="worker", cwd=str(tmp_path), model="hubastra", effort="max")
     response = await sessions.create_session(sessions.CreateSessionRequest(**args, persistent_deadline_seconds=7200))

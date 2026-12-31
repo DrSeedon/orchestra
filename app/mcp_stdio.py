@@ -133,25 +133,45 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
     "spawn_worker": (
-        "Spawn worktree worker with task_id OR auto_task_title and owned_dirs array. Optional template=id[@sha8]. Reuse delivery_id on retry. "
-        "Default pipeline Hub effort is high. Hub Opus and Sonnet require a designated studio and "
-        "Direct Relay, and respect deny_hub. Hub Opus 5.6 (hubopus, hubopus5.6) accepts explicit xhigh/max. "
-        "hubneon accepts xhigh, hubastra max or persistent with acceptance_command."
+        "Spawn worktree worker with repo_path, task_id OR auto_task_title and owned_dirs array. "
+        "Omit role for worker. Put specialties in task. Omit effort for pipeline defaults (or pass high when default is high). "
+        "Optional template=id[@sha8]. Omit delivery_id or use a UUID. Reuse it on retry. mcp_servers is JSON object text. "
+        "Hub Opus and Sonnet require a designated studio and Direct Relay, and respect deny_hub. "
+        "Hub Opus 5.6 (hubopus, hubopus5.6) accepts explicit xhigh/max. hubneon accepts xhigh, "
+        "hubastra max or persistent with bound acceptance_command or auto_task_acceptance_command."
     ),
-    "send_message": "Wake agent. Reuse UUID delivery_id on retry. Quota queues. Steer via kind=blocked|out_of_scope|false_premise|urgent|interrupt.",
-    "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
+    "send_message": (
+        "Wake agent. Keys to and message are case-sensitive. For a new call omit delivery_id or use a UUID. "
+        "Reuse delivery_id on retry. Quota queues. Steer via kind=blocked|out_of_scope|false_premise|urgent|interrupt."
+    ),
+    "search_logs": (
+        "Regex search logs by date (YYYY-MM-DD). Omit kinds for user_message,text. CSV e.g. tool,tool_result or all alone. "
+        "Use get_log_context on hits. Narrow dates if truncated."
+    ),
     "list_agents": "List orchestrators and workers in project.",
     "get_worker_logs": "Get recent logs from a worker.",
     "get_log_context": "Fetch messages around a log_id from search_logs.",
     "worker_wip": "Show uncommitted files and unmerged commits (empty base_ref uses persisted base).",
-    "kill_worker": "Stop and archive a worker. Blocked by dirty/unmerged work unless force=True.",
+    "kill_worker": "Archive idle worker after worker_wip. Preserve dirty or unmerged work. Use stop_worker for a reversible stop.",
     "send_file": "Queue local file for Telegram delivery. Retry ambiguous sends with same event_id. as_document forces doc.",
     "send_files": "Queue local files for Telegram album. Retry ambiguous sends with same event_id. Auto-splits mixed/long.",
-    "merge_worker": "Squash worker branch durably with exact expected_head and acceptance_note. auto_archive=True archives on SUCCEEDED; STILL RUNNING wakes you.",
+    "merge_worker": (
+        "Squash worker branch durably with exact expected_head and acceptance_note. "
+        "For bound task_outcome=continue omit task_id, next_task_id and auto_archive. "
+        "On a bound task use complete with next_task_id or auto_archive. Explicit task_id needs complete. "
+        "Taskless auto_archive omits task_outcome. Archive and handoff conflict. "
+        "auto_archive=True archives on SUCCEEDED. STILL RUNNING wakes you."
+    ),
     "task_create": "Create task in project. Price in exact currency; lifecycle status platform-owned. Retry with same request_key.",
-    "task_update": "Update fields (tags replace list). Platform owns lifecycle. Parent accept_action clear/rebase_base needs expected_revision.",
+    "task_update": (
+        "Update fields (tags replace list). Platform owns lifecycle. "
+        "Standalone parent accept_action=clear|rebase_base requires expected_revision. Omit both on every other edit."
+    ),
     "task_get": "Get task by par. Optional project overrides scope.",
-    "bg_create": "Durable bg job; wakes target.",
+    "bg_create": (
+        "Durable bg job. Wakes target. Use type=run with command for one execution. timer needs delay_seconds. "
+        "file, command, ssh and cron_command require pattern. cron and cron_command recur and need cron_expr."
+    ),
     "set_timer": "Durable follow_up (<=8 active). Only *-cron luna schedules.",
     "list_timers": "List active/fired durable timers.",
     "cancel_timer": "Cancel an active durable timer.",
@@ -388,8 +408,10 @@ class OrchestraMCP(FastMCP):
             visible |= _META_ORCHESTRA_TOOLS
             descriptions = {
                 **_COMPACT_TOOL_DESCRIPTIONS,
-                "orchestra_tool_call": "Call deferred Orchestra tool (use orchestra_tool_describe for schema). "
-                                       "Deferred: " + ", ".join(deferred) + ".",
+                "orchestra_tool_call": (
+                    "Call deferred with exact tool name and arguments object. Get schema via orchestra_tool_describe(tool=...). "
+                    "Deferred: " + ", ".join(deferred) + "."
+                ),
             }
         compact = []
         for tool in tools:
@@ -397,7 +419,7 @@ class OrchestraMCP(FastMCP):
                 continue
             if tool.name in descriptions:
                 tool = tool.model_copy(update={"description": descriptions[tool.name]})
-            if tool.name in _TIMER_TOOLS or tool.name in {"spawn_worker", "merge_worker", "task_create", "task_update"}:
+            if tool.name != "bg_create":
                 # Omit generated labels in the 16 KB compact catalog. Keep
                 # every argument, type, default and validation constraint.
                 tool = tool.model_copy(deep=True)
@@ -1833,6 +1855,24 @@ def _owned_dirs_array(value: list[str] | str | None) -> list[str]:
     return value
 
 
+def _preflight_high_effort(model: str, role: str) -> None:
+    from app.models import resolve_model
+    from app.pipeline import DEFAULT_PIPELINE, get_role, require_high_default
+
+    try:
+        canonical = resolve_model(model)
+    except ValueError:
+        # Sanitized stdio may lack a server-only model registration.
+        return
+    try:
+        spec = get_role(DEFAULT_PIPELINE, role or "worker")
+    except FileNotFoundError:
+        # Only the server can resolve an unavailable manifest or inherited role.
+        return
+    if spec is not None:
+        require_high_default(spec, canonical)
+
+
 @mcp.tool()
 async def spawn_worker(name: str, task: str, repo_path: str,
                        model: str,
@@ -1850,7 +1890,7 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        auto_task_title: str = "",
                        auto_task_priority: int = 2,
                        auto_task_acceptance_command: str = "",
-                       effort: Literal["max", "xhigh", "persistent"] | None = None,
+                       effort: Literal["high", "max", "xhigh", "persistent"] | None = None,
                        persistent_deadline_seconds: int | None = None,
                        accept_criterion: str = "", accept_command: str = "",
                        accept_env: str = "",
@@ -1858,11 +1898,12 @@ async def spawn_worker(name: str, task: str, repo_path: str,
     """Spawn an isolated git worktree worker. Follow model-routing, with no paid fallback.
     Bind an existing task_id OR create auto_task_title (priority 0-3, orchestrator-only
     auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
-    as exact names and mcp_servers as a JSON object. Pass optional template="id" or "id@sha8"
-    to prepend a validated worker recipe to the initial task (task provides key: value inputs;
-    caller args override template defaults). Empty base_branch uses pipeline policy.
+    as exact names and mcp_servers as JSON-encoded text containing a JSON object.
+    Pass optional template="id" or "id@sha8" to prepend a validated worker recipe to
+    the initial task (task provides key: value inputs, caller args override template defaults).
+    Empty base_branch uses pipeline policy.
     Retry ambiguous calls with the same delivery_id and inputs. Quota gates precede allocation.
-    Omit effort to follow the pipeline (high for all Hub aliases in the default pipeline).
+    Omit effort to follow the pipeline default (or pass "high" only when the model's pipeline default is high).
     Hub Opus (hubopus, hubopus5.6) and Hub Sonnet (hubsonnet) require a designated studio
     project and Direct Relay, and respect deny_hub. Hub Opus 5.6 accepts explicit xhigh or max.
     Choose xhigh for hubneon, max for hubastra, or persistent for hubastra workers only with acceptance_command,
@@ -1899,13 +1940,17 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         "initial_task_title": task,
         "disabled_tools": parse_disabled_tools(disabled_tools),
     }
-    if effort:
-        if effort != "persistent":
-            from app.models import validate_effort_override
-            try:
+    if effort is not None:
+        from app.models import validate_effort_override
+        try:
+            if effort == "high":
+                if persistent_deadline_seconds is not None:
+                    raise ValueError("persistent_deadline_seconds requires persistent effort")
+                _preflight_high_effort(model, role)
+            elif effort != "persistent":
                 validate_effort_override(model, effort)
-            except ValueError as exc:
-                raise ApiToolError(code="invalid_argument", message=str(exc), details={"field": "effort"}) from exc
+        except ValueError as exc:
+            raise ApiToolError(code="invalid_argument", message=str(exc), details={"field": "effort"}) from exc
         body["effort"] = effort
     if persistent_deadline_seconds is not None:
         body["persistent_deadline_seconds"] = persistent_deadline_seconds
@@ -3081,7 +3126,7 @@ async def send_file(
     as_document: bool = False,
     event_id: str = "",
 ) -> str:
-    """Queue a local file for durable Telegram delivery. Terminal delivery failures wake the sender automatically. Omit the optional UUID string delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. If this call's outcome is ambiguous, repeat send_file with the same event_id and inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); images above 10 485 760 bytes become documents; MP4 is sent as video with document fallback; as_document forces a document."""
+    """Queue a local file for durable Telegram delivery. Terminal delivery failures wake the sender automatically. Omit event_id on ordinary sends. Reuse the same event_id only to retry an ambiguous send with identical inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); images above 10 485 760 bytes become documents; MP4 is sent as video with document fallback; as_document forces a document."""
     event_id = event_id.strip() if isinstance(event_id, str) else ""
     if not event_id:
         event_id = str(uuid.uuid4())
@@ -3146,7 +3191,7 @@ async def send_files(
     as_document: bool = False,
     event_id: str = "",
 ) -> str:
-    """Queue an ordered batch for durable Telegram album delivery. Terminal delivery failures wake the sender automatically. Omit the optional UUID string delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. If this call's outcome is ambiguous, repeat send_files with the same event_id and inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); albums hold up to 10 files of one kind and longer/mixed batches split automatically; as_document forces documents."""
+    """Queue an ordered batch for durable Telegram album delivery. Terminal delivery failures wake the sender automatically. Omit event_id on ordinary sends. Reuse the same event_id only to retry an ambiguous send with identical inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); albums hold up to 10 files of one kind and longer/mixed batches split automatically; as_document forces documents."""
 
     if (
         not isinstance(paths, list)

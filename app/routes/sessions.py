@@ -15,13 +15,17 @@ from collections import Counter
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, Literal
+from typing import Annotated, Any, Optional, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, field_validator, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError, WrapValidator,
+    field_validator, model_validator,
+)
+from yaml import YAMLError
 
 from app.db import (
     run_write,
@@ -54,6 +58,7 @@ from app.models import (
     get_model_spec, scope_gate_kwargs,
 )
 from app.manager import LifecycleQuarantineError, SpawnConflict
+from app.pipeline import SpawnEffortError, get_role, require_high_default
 from app.quota_gate import QuotaGateError
 from app.routes.errors import keyed_auth_required
 from app.routes.tm import GoalFields, _acceptance_actor
@@ -345,16 +350,22 @@ class CreateSessionRequest(GoalFields):
         if self.use_worktree and not self.repo_path:
             raise ValueError("repo_path required when use_worktree=True")
         if self.is_orchestrator and "model" not in self.model_fields_set:
-            from app.pipeline import get_role
-            from yaml import YAMLError
-
             try:
                 role = get_role(self.pipeline or "default", self.role or "orchestrator")
             except (OSError, YAMLError) as error:
                 raise ValueError(str(error)) from error
             if role is not None and role.is_orchestrator:
                 self.model = resolve_model(role.model)
-        if self.effort not in (None, "persistent"):
+        if self.effort == "high" and not self.standalone:
+            role_name = self.role or ("orchestrator" if self.is_orchestrator else "worker")
+            try:
+                active, _, _ = manager._spawn_pipeline(
+                    (self.scope or self.cwd).rstrip("/"), self.pipeline, role_name, self.parent_name,
+                )
+                require_high_default(get_role(active, role_name), self.model)
+            except (OSError, YAMLError) as exc:
+                raise SpawnEffortError("Cannot verify the pipeline default for high effort") from exc
+        elif self.effort not in (None, "persistent"):
             validate_effort_override(self.model, self.effort, standalone=self.standalone)
         return self
 
@@ -607,8 +618,21 @@ async def update_session_checklist(name: str, req: ChecklistUpdateRequest, reque
     return {"ok": True, **result}
 
 
+def _validate_create_body(value, handler):
+    """Return 400 for a manifest mismatch and retain normal 422s for malformed bodies."""
+    try:
+        return handler(value)
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            cause = error.get("ctx", {}).get("error")
+            if isinstance(cause, SpawnEffortError):
+                raise HTTPException(status_code=400, detail=str(cause)) from exc
+        raise
+
+
 @router.post("/api/sessions", status_code=201)
-async def create_session(req: CreateSessionRequest, request: Request = None):
+async def create_session(req: Annotated[CreateSessionRequest, WrapValidator(_validate_create_body)],
+                         request: Request = None):
     if _workflow(request):
         from app.routes.workflows import spawn
         return await spawn(req, request, _create_session)
@@ -846,6 +870,8 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
         if session._spawn_warning:
             d["spawn_warning"] = session._spawn_warning
         return d
+    except SpawnEffortError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
     except PersistentModeError as exc:
         return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
     except SpawnConflict as conflict:

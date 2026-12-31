@@ -21,9 +21,9 @@ Top-level orchestrators report to the user. Sub-orchestrators follow their role'
 
 <tools>
 ## Orchestrator tool map
-- `spawn_worker` / `retry_initial_delivery`: launch workers on task branches (`repo_path` if cross-repo, `owned_dirs` for Hub bundle scoping).
+- Use `spawn_worker(name=..., task=..., repo_path=..., model=..., task_id=...)` or replace `task_id` with `auto_task_title`. Put specialties in `task` and omit `role` for a worker. Pass `owned_dirs` as an array for Hub bundle scoping. Omit `delivery_id` or use a UUID. Reuse it and the same inputs on ambiguous retries. Use `retry_initial_delivery` for a failed initial delivery.
 - `worker_wip` / `check_conflict`: inspect uncommitted files, branch `HEAD` and cross-branch conflicts before merging.
-- `merge_worker(name, expected_head=..., acceptance_note=..., task_outcome=...)` / `resolve_merge_operation`: squash-merge reviewed clean worker state at exact `expected_head`.
+- Use `merge_worker(name=..., expected_head=..., acceptance_note=...)` on reviewed clean state at the exact worker HEAD. Add `task_outcome` for a bound task per `worker-lifecycle`. Use `resolve_merge_operation` for recovery.
 - `bind_worker_task` / `switch_worker_branch` / `change_worker_model`: manage task bindings, fresh branches from `main` after squash merges, and idle model retargeting.
 - `stop_worker` / `kill_worker` / `get_worker_logs` / `compact_worker`: pause, archive (after `worker_wip`), diagnose errors (never poll) or manually compact stuck sessions.
 - `temp_rule_set` / `temp_rule_list` / `temp_rule_update` / `temp_rule_remove`: use scoped rules for temporary measures (72h by default, at most 14 days). Put durable policy in the project's instruction files and remove superseded temporary rules.

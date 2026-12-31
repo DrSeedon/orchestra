@@ -20,7 +20,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import (
-    ALIASES, HUB_ASTRA_MODEL, HUB_DEFAULT_EFFORT, HUB_OPUS_MODELS, MODELS, validate_model_effort,
+    ALIASES, HUB_ASTRA_MODEL, HUB_DEFAULT_EFFORT, HUB_OPUS_MODELS, MODELS,
+    backend_for_model, validate_model_effort,
 )
 from app.tool_scoping import parse_disabled_tools
 
@@ -691,6 +692,17 @@ def resolve_effort(effort: EffortSpec | None, model: str, runtime: str, *,
             validate_model_effort(canonical, val)
             return val
     return fallback
+
+
+class SpawnEffortError(ValueError):
+    """The requested high alias does not match the effective role's default."""
+
+
+def require_high_default(role: ResolvedRole | None, model: str) -> str:
+    default = resolve_effort(role.effort, model, backend_for_model(model), at_spawn=True) if role else None
+    if default != "high":
+        raise SpawnEffortError("effort='high' requires a high pipeline default. Omit effort to inherit the default.")
+    return default
 
 
 def get_role(pipeline_name: str, role: str) -> ResolvedRole | None:

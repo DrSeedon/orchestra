@@ -384,7 +384,8 @@ their `CREDITS.md` stay in the external kit directory. `make.py` runs sound QA a
   found in recognition (from `say` or `sub`; Deepgram writes numbers as digits and names in
   Latin). Below 0.85, or a missing name/key word, means unclear synthesis: rephrase. A number
   written differently («два» → «2») is not a problem. Recognition does not score intonation.
-- Send with `send_file(path_to_mp4)`; MP4 goes as an inline video.
+- Send inline video with `send_file(path=path_to_mp4)`. Omit `event_id` on ordinary sends.
+  Reuse the same `event_id` and inputs only when retrying an ambiguous send.
 - **Continuous skill feedback loop (owner decision, 2026-12-10):** after every owner video review,
   immediately log concrete "what worked / what confused" findings in the project's local video rules
   and escalate universal lessons into the global `explainer-craft` and `video-artifact` skills.

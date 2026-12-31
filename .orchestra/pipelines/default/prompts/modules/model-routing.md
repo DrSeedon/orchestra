@@ -2,7 +2,7 @@
 ## Model routes and quota pools
 
 Select an explicit route by task fit, provider availability and live quota admission
-in `app/models.py` and `app/quota_gate.py`. The pipeline manifest sets default effort.
+in `app/models.py` and `app/quota_gate.py`. Omit `effort` on `spawn_worker` to inherit the pipeline default.
 When admission refuses a route, report the blocker or wait. Model changes and paid
 API credits require explicit authorization. A catalog entry can represent historical
 usage and does not grant worker admission.
