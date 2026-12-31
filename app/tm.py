@@ -458,10 +458,16 @@ def _goal_binding(conn, task: dict, actor: dict) -> goal_writer.Binding | None:
                                subject.worker["worktree_path"], subject.worker["branch"], row["base_branch"])
 
 
+_ACCEPT_ACTION_HINT = (
+    "Only a parent can use a standalone accept_action=clear or rebase_base with "
+    "expected_revision from task_get.task_revision. Omit both on other edits."
+)
+
+
 def _goal_edit(conn, task, actor, action, expected_revision, rebase_base):
     goal_writer.require_enabled()
     if not expected_revision or task["task_revision"] != expected_revision:
-        raise ValueError("expected_revision must match the current task revision")
+        raise ValueError("expected_revision must match the current task revision. " + _ACCEPT_ACTION_HINT)
     actor = _normalize_acceptance_actor(actor)
     binding = _goal_binding(conn, task, actor)
     if not binding:
@@ -556,7 +562,7 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
     )
     if goal_edit:
         if acceptance_touched:
-            raise ValueError("an explicit acceptance action cannot include other acceptance fields")
+            raise ValueError("an explicit acceptance action cannot include other acceptance fields. " + _ACCEPT_ACTION_HINT)
         previous = parse_acceptance_oracle(task["acceptance_oracle_json"])
         revised = goal_edit.apply(dict(previous, command=task["acceptance_command"]))
         updates.extend(("acceptance_command = ?", "acceptance_oracle_json = ?"))
@@ -1723,7 +1729,7 @@ def api_update_task(par: str, title: str | None = None,
                     if accept_action not in {"clear", "rebase_base"} or any(
                         value is not None for value in (title, description, price, status, assignee, priority, tags)
                     ):
-                        raise ValueError("use a standalone clear or rebase_base acceptance action")
+                        raise ValueError(_ACCEPT_ACTION_HINT)
                     edit = _goal_edit(conn, task, acceptance_actor, accept_action, expected_revision, rebase_base)
                 price_rub = price if price is not None else None
                 result = update_task(

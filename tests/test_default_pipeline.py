@@ -803,7 +803,6 @@ def test_council_workflow_run_and_two_round_protocol_contract():
     """V-1507: workflow_run + Mode A/Mode B (Blind -> 1x Anonymous Cross-Critique) contract."""
     import ast
     import re
-    import textwrap
 
     routing = P.prompt_path(PIPELINE, "modules/model-routing.md").read_text(encoding="utf-8")
     for anchor in ("workflow_run", "orchestra-workflow", "Mode A", "Mode B", "Anonymous Cross-Critique"):
@@ -833,8 +832,7 @@ def test_council_workflow_run_and_two_round_protocol_contract():
     blocks = re.findall(r"```python\n(.*?)```", workflow_skill, re.S)
     assert len(blocks) >= 3
     for idx, block in enumerate(blocks):
-        wrapped = "async def _wf():\n" + textwrap.indent(block, "    ")
-        ast.parse(wrapped, filename=f"orchestra-workflow.md#block{idx}")
+        compile(block, f"orchestra-workflow.md#block{idx}", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 
 
 def test_deep_research_swarm_skill_delivery_and_budget(tmp_path):

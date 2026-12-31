@@ -474,3 +474,16 @@ async def test_workflow_cleanup_preserves_restart_recovery(site, monkeypatch, st
     stop.assert_not_called()
     remove.assert_not_called()
     assert initial_deliveries.get_initial_delivery(delivery_id, site.scope)["delivery_state"] == "QUEUED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("script,from_file", [("return 'private-marker'", False), ("if private_marker", True)])
+async def test_bad_workflow_creates_no_run(site, tmp_path, script, from_file):
+    data = {"description": "invalid", "script": script}
+    if from_file:
+        (tmp_path / "bad.py").write_text(data.pop("script"))
+        data["script_path"] = "bad.py"
+    response = await site.client.post("/api/workflows/run", json=data, headers=site.headers)
+    assert response.status_code == 400
+    assert "line 1" in response.json()["detail"] and "private" not in response.text
+    assert not list(bg.WORKFLOW_RUNS_DIR.glob("wf-*"))

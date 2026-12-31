@@ -885,7 +885,8 @@ def validate_spawn(pipeline_name: str, parent_role: str | None, child_role: str)
     if child_role not in cfg.roles:
         raise ValueError(
             f"unknown role '{child_role}' in pipeline '{pipeline_name}'. "
-            f"known={known_roles(pipeline_name)}")
+            f"known={known_roles(pipeline_name)}. Use a listed pipeline role "
+            "(e.g. worker or full-cycle if allowed) and put specialties in task.")
     if "*" in parent.can_spawn:
         return
     if child_role not in parent.can_spawn:

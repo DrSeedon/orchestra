@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app import tm as _tm
+from app.completion_validation import CompletionValidationError, REVISION_PATTERN
 from app.project_catalog import CatalogError, catalog, catalog_problems, own_catalog
 
 router = APIRouter(prefix="/api/tm", tags=["task-manager"])
@@ -130,7 +131,7 @@ class TaskCompletionRequest(BaseModel, extra="forbid"):
     outcome: str
     evidence_id: str = Field(min_length=1, max_length=256)
     request_key: str = Field(min_length=1, max_length=128)
-    expected_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    expected_revision: str | None = Field(default=None, pattern=REVISION_PATTERN)
 
 
 @router.post("/tasks/{task_id}/complete")
@@ -157,6 +158,8 @@ async def tm_complete_task(task_id: str, req: TaskCompletionRequest, request: Re
         return JSONResponse({"error": str(exc)}, status_code=409)
     except TaskConflict:
         return JSONResponse({"error": "task storage conflict, retry with the same key"}, status_code=409)
+    except CompletionValidationError as exc:
+        return JSONResponse({"code": exc.code, "error": str(exc)}, status_code=400)
     except ValueError:
         return JSONResponse({"error": "invalid task completion request"}, status_code=400)
 

@@ -2330,7 +2330,10 @@ def parse_log_kinds(kinds: str | None) -> tuple[str, ...] | None:
         return None
     unknown = [k for k in items if k not in LOG_SEARCH_KINDS]
     if unknown:
-        raise ValueError(f"unknown kinds: {', '.join(unknown)}")
+        raise ValueError(
+            f"unknown kinds: {', '.join(unknown[:5])}. "
+            f"Allowed: {', '.join(sorted(LOG_SEARCH_KINDS))}. Use all alone."
+        )
     return items
 
 

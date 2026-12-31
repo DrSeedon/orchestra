@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** MCP rejects ambiguous revision and destructive flag inputs before parsing, suggests available tool names, and explains completion errors without exposing submitted values. Invalid workflow scripts fail before a run is created.
+
 - **Changed** Compact MCP tools give clearer argument and retry guidance. Worker spawns accept `effort="high"` when it matches the pipeline default and continue to follow future manifest changes.
 
 - **Fixed** Antigravity retries missed MCP registration before dispatch and stops promptly on cancellation. Russian handoff notices explain when a retry is safe and when to check for partial results first.

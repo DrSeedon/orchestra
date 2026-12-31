@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -37,6 +38,7 @@ from pydantic import AnyUrl
 # Единственный владелец правила «ошибка обязана назвать себя». Модуль на голой
 # stdlib — этот процесс запускается как СКРИПТ (runtime_env: python mcp_stdio.py)
 # и ничего больше из app/ не тянет.
+from app.completion_validation import REVISION_MESSAGE, REVISION_PATTERN, evidence_message
 from app.cross_repo import cross_repo_note as _cross_repo_note
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
@@ -278,6 +280,10 @@ def mcp_tool_result(
         else:
             text = json.dumps(result, ensure_ascii=False)
     if envelope:
+        hint = envelope["details"].get("hint")
+        if isinstance(hint, str) and hint.strip():
+            hint = hint.strip()
+            text = f"{_safe_response_text(text)[:max(0, 999 - len(hint))]}\n{hint}"
         text = _safe_response_text(text)
     return CallToolResult(
         content=[TextContent(type="text", text=text or "OK")],
@@ -367,6 +373,63 @@ def _is_orchestra_orchestrator_caller() -> bool:
     if not scope or not expected:
         return False
     return scope == expected or os.path.realpath(scope) == os.path.realpath(expected)
+
+
+def _tool_suggestions(name: str, offered: set[str]) -> list[str]:
+    def tokens(value: str, normalize: bool) -> list[str]:
+        parts = value.split("_")
+        if normalize:
+            parts = [p[:-1] if len(p) > 3 and p.endswith("s") and not p.endswith(("ss", "us", "is"))
+                     else p for p in parts]
+        return sorted(parts)
+
+    ranked = []
+    for normalize in (False, True):
+        wanted = tokens(name, normalize)
+        ranked.extend(sorted(t for t in offered.difference(ranked) if tokens(t, normalize) == wanted))
+    ranked.extend(get_close_matches(name, sorted(offered.difference(ranked)), n=3))
+    return ranked[:3]
+
+
+# Bound counter cardinality to registered names. Client metadata remains observe-only.
+UNKNOWN_ARGUMENT_COUNTS: Counter[str] = Counter()
+_STRICT_FLAGS = {"kill_worker": ("force",), "merge_worker": ("auto_archive", "waive_diff_budget")}
+_DELIVERY_HINT = "Omit delivery_id for a new call or use a UUID. Reuse the same UUID on retry."
+_SERVERS_HINT = "Pass a JSON object encoded as text, e.g. '{}'."
+
+
+def _observe_unknown_arguments(tool, arguments: dict) -> None:
+    if tool.name in READ_ONLY_MCP_TOOLS and tool.name != "orchestra_tool_call":
+        return
+    unknown = arguments.keys() - tool.parameters["properties"].keys()
+    if unknown:
+        UNKNOWN_ARGUMENT_COUNTS[tool.name] += 1
+        logger.warning("Unexpected MCP keys for %s: %r", tool.name, [k[:64] for k in sorted(unknown)[:8]])
+
+
+def _guard_raw_arguments(tool, arguments: dict) -> None:
+    # FastMCP pre-parses JSON strings before applying Pydantic coercions.
+    for key in ("expected_revision", "effort", "arguments"):
+        value = arguments.get(key)
+        if key in tool.parameters["properties"] and isinstance(value, str) and value.strip().lower() == "null":
+            raise ApiToolError("invalid_argument", f"{key} cannot be the string 'null'",
+                               details={"field": key, "hint": "Omit the field or pass JSON null where allowed."})
+    for key in _STRICT_FLAGS.get(tool.name, ()):
+        if key in arguments and not isinstance(arguments[key], bool):
+            raise ApiToolError("invalid_argument", f"{key} requires a boolean",
+                               details={"field": key, "hint": "Pass JSON true or false without quotes."})
+    if tool.name == "spawn_worker" and not isinstance(arguments.get("mcp_servers", ""), str):
+        raise ApiToolError("invalid_argument", "mcp_servers must be JSON text",
+                           details={"field": "mcp_servers", "hint": _SERVERS_HINT})
+    if tool.name == "complete_task":
+        task_id = arguments.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ApiToolError("invalid_argument", "A non-empty task_id is required",
+                               details={"field": "task_id", "hint": "Use the task ID from task_get."})
+        revision = arguments.get("expected_revision")
+        if revision is not None and (not isinstance(revision, str) or not re.fullmatch(REVISION_PATTERN, revision)):
+            raise ApiToolError("INVALID_COMPLETION_REVISION_FORMAT", REVISION_MESSAGE, status=422,
+                               details={"field": "expected_revision"})
 
 
 class OrchestraMCP(FastMCP):
@@ -460,7 +523,7 @@ class OrchestraMCP(FastMCP):
         elif offered & _META_ORCHESTRA_TOOLS:
             visible = {tool.name for tool in await self.list_tools()}
             offered.difference_update(_META_ORCHESTRA_TOOLS - visible)
-        suggestions = get_close_matches(name, offered, n=3)
+        suggestions = _tool_suggestions(name, offered)
         message = f"Unknown Orchestra tool {name!r}"
         if suggestions:
             message += ". Did you mean " + ", ".join(suggestions) + "?"
@@ -575,7 +638,22 @@ class OrchestraMCP(FastMCP):
                 await _require_active_acp_turn()
             if name in RETIRED_ORCHESTRA_TOOLS:
                 return mcp_tool_result(_retired_tool_message(name))
-            await self._resolve_tool(name)
+            tool = await self._resolve_tool(name)
+            target = None
+            if name == "orchestra_tool_call" and isinstance(arguments.get("tool"), str):
+                target_name = arguments["tool"]
+                if target_name in RETIRED_ORCHESTRA_TOOLS:
+                    return mcp_tool_result(_retired_tool_message(target_name))
+                target = await self._resolve_tool(target_name, via_meta=True)
+            if tool is not None:
+                _observe_unknown_arguments(tool, arguments)
+                _guard_raw_arguments(tool, arguments)
+            if target is not None:
+                # Check raw objects before even the wrapper is parsed. The target
+                # also checks its own inputs, including legacy JSON-encoded objects.
+                nested = arguments.get("arguments")
+                if nested is None or isinstance(nested, dict):
+                    _guard_raw_arguments(target, nested or {})
             if name in {"temp_rule_set", "temp_rule_update"} and "keep" in arguments:
                 raise ApiToolError(code="invalid_argument",
                                    message="keep is no longer supported; put durable rules in project instructions")
@@ -950,8 +1028,26 @@ def _response_error(
     response: "httpx.Response",
     payload: Any,
     request_id: str,
+    *, outcome: str = "",
 ) -> ApiToolError:
     body = payload if isinstance(payload, dict) else {}
+    if response.status_code == 422 and re.fullmatch(r"/api/tm/tasks/[^/]+/complete", path):
+        # FastAPI includes the submitted input even for unexpected fields. Never
+        # forward any server text, result or metadata from a validation failure.
+        code, message = "invalid_argument", "Invalid task completion request. Check complete_task parameters."
+        details = {}
+        issues = body.get("detail")
+        for issue in issues if isinstance(issues, list) else ():
+            loc = issue.get("loc") if isinstance(issue, dict) else None
+            if loc == ["body", "expected_revision"]:
+                code, message = "INVALID_COMPLETION_REVISION_FORMAT", REVISION_MESSAGE
+                details["field"] = "expected_revision"
+                break
+            if loc == ["body", "evidence_id"]:
+                code, message = "INVALID_COMPLETION_EVIDENCE", evidence_message(outcome)
+                details["field"] = "evidence_id"
+                break
+        return ApiToolError(code, message, status=422, request_id=request_id, details=details)
     raw_error = body.get("error")
     server_error = raw_error if isinstance(raw_error, dict) else {}
 
@@ -1397,7 +1493,10 @@ async def _api(method: str, path: str, *, retry_on_restart: bool = True, **kwarg
                     await asyncio.sleep(delay)
                     attempt += 1
                     continue
-            error = _response_error(method, path, response, payload, request_id)
+            error = _response_error(
+                method, path, response, payload, request_id,
+                outcome=json_payload.get("outcome", "") if isinstance(json_payload, dict) else "",
+            )
             if attempt > 0:
                 error.details["attempts"] = attempt + 1
             raise error
@@ -1966,13 +2065,13 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                 raise ApiToolError(
                     code="invalid_argument",
                     message="mcp_servers must be a JSON object",
-                    details={"field": "mcp_servers"},
+                    details={"field": "mcp_servers", "hint": _SERVERS_HINT},
                 )
         except json.JSONDecodeError as e:
             raise ApiToolError(
                 code="invalid_argument",
                 message=f"mcp_servers is not valid JSON: {e}",
-                details={"field": "mcp_servers"},
+                details={"field": "mcp_servers", "hint": _SERVERS_HINT},
             ) from e
     if owned_dirs is not None:
         body["owned_dirs"] = _owned_dirs_array(owned_dirs)
@@ -2009,7 +2108,7 @@ async def spawn_worker(name: str, task: str, repo_path: str,
             raise ApiToolError(
                 code="invalid_argument",
                 message="delivery_id must be a UUID",
-                details={"field": "delivery_id"},
+                details={"field": "delivery_id", "hint": _DELIVERY_HINT},
             ) from error
     body["initial_delivery_id"] = delivery_id
     try:
@@ -2243,7 +2342,7 @@ async def send_message(
             raise ApiToolError(
                 code="invalid_argument",
                 message="delivery_id must be a UUID",
-                details={"field": "delivery_id"},
+                details={"field": "delivery_id", "hint": _DELIVERY_HINT},
             ) from error
     from app import fan_barrier
 
@@ -2464,7 +2563,7 @@ async def cancel_message_delivery(delivery_id: str) -> dict[str, Any]:
         raise ApiToolError(
             code="invalid_argument",
             message="delivery_id must be a UUID",
-            details={"field": "delivery_id"},
+            details={"field": "delivery_id", "hint": "Use the UUID from the original message receipt."},
         ) from error
     result = await _api("POST", f"{_message_delivery_status_path(delivery_id)}/cancel")
     if not isinstance(result, dict):
@@ -3583,6 +3682,9 @@ def _merge_tool_result_full(result: dict[str, Any]) -> CallToolResult:
         }
         result = {**result, "error": error}
     message = _safe_response_text(str(error.get("message") or error.get("code") or "merge failed"))
+    if error.get("code") == "INVALID_AUTO_ARCHIVE":
+        action_message = ("For auto_archive omit next_task_id. Use task_outcome='complete' on a bound task. "
+                          "For a taskless worker omit task_outcome.")
     text = (
         f"Merge operation {operation_id}: {state} — {message}. "
         f"{action_message or 'Do not merge manually; follow next_action.'}"
@@ -3684,7 +3786,7 @@ async def merge_worker(
     verbose: bool = False,
     auto_archive: bool = False,
 ) -> CallToolResult:
-    """Durably squash a worker branch; waits for outcome. A slow STILL RUNNING result supplies a background wake: end the turn or do independent work, do not poll. Follow receipt recovery instructions; FAILED/PARTIAL/UNKNOWN require investigation. operation_id resumes only an accepted operation with its original payload (never reuse after commit_point=NOT_REACHED); branch drift is refused and needs a new operation. Before new work inspect worker_wip and pass its exact expected_head plus acceptance_note (acceptance decision and reason for absent model review); no separate attestation required. Verify the landed target afterward. The default receipt is compact; verbose=true returns full gate output and durable detail. Acceptance needs a full 40-character SHA and a meaningful note of at least 15 characters. waive_diff_budget is orchestrator-only and recorded in the result. task_outcome selects complete/continue; next_task_id preserves lifecycle handoff. auto_archive=True archives the worker post-commit strictly on SUCCEEDED (rejected with next_task_id or task_outcome='continue'; non-fatal if archive fails). Explicit task_id requires task_outcome='complete' (omit task_id to continue a bound task with task_outcome='continue'). On a taskless adhoc branch, task_id promotes committed work before merging; omitting task_id refuses a strict task-lifecycle merge."""
+    """Durably squash a worker branch; waits for outcome. A slow STILL RUNNING result supplies a background wake: end the turn or do independent work, do not poll. Follow receipt recovery instructions; FAILED/PARTIAL/UNKNOWN require investigation. operation_id resumes only an accepted operation with its original payload (never reuse after commit_point=NOT_REACHED); branch drift is refused and needs a new operation. Before new work inspect worker_wip and pass its exact expected_head plus acceptance_note (acceptance decision and reason for absent model review); no separate attestation required. Verify the landed target afterward. The default receipt is compact; verbose=true returns full gate output and durable detail. Acceptance needs a full 40-character SHA and a meaningful note of at least 15 characters. waive_diff_budget is orchestrator-only and recorded in the result. task_outcome selects complete/continue; next_task_id preserves lifecycle handoff. auto_archive=True archives the worker post-commit strictly on SUCCEEDED (rejected with next_task_id or task_outcome='continue'; non-fatal if archive fails). Explicit task_id requires task_outcome='complete' (omit task_id to continue a bound task with task_outcome='continue'). For taskless auto_archive omit task_outcome. On a taskless adhoc branch, task_id promotes committed work before merging."""
     def render(result: dict[str, Any]) -> CallToolResult:
         return _merge_tool_result(result, verbose=True) if verbose else _merge_tool_result(result)
 
@@ -4312,7 +4414,7 @@ async def complete_task(task_id: str, outcome: Literal["reported", "verified", "
     To report after an edit, review task_get and pass its task_revision as expected_revision.
     Use merge_worker for unintegrated commits.
     Preserved workflow candidate IDs support reported only, including after archive.
-    Verified requires independent proof. Retry with the identical key and arguments.
+    For verified use the accepted verification operation ID as evidence_id. Retry with the identical key and arguments.
     """
     from app.task_refs import parse_task_ref
 
@@ -4593,6 +4695,8 @@ async def bg_create(type: str, message: str = "", target: str = "",
             idempotency_key=key,
         )
     except ApiToolError as error:
+        if error.status == 400 and error.message == "pattern is required":
+            error.details["hint"] = 'Supply a watcher pattern or use type="run" with command for one execution.'
         if error.outcome_unknown:
             error.details = {**error.details, "request_key": key}
             error.result = {

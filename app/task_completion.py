@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from app import db, tm
+from app.completion_validation import CompletionValidationError, REVISION_MESSAGE, REVISION_PATTERN, evidence_message
 from app.session_state import ACTIVE_SESSION_STATUSES
 from app.task_refs import parse_task_ref, task_ref
 from app.tool_scoping import WORKFLOW_ROLES, parse_disabled_tools
@@ -207,12 +208,18 @@ def complete_task(task_id: str, outcome: str, evidence_id: str, request_key: str
                   expected_revision: str | None = None) -> dict:
     """Commit a disposition or resume the same authenticated request after response loss."""
     ref = parse_task_ref(task_id)
-    if (outcome not in OUTCOMES or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_key)
-            or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", evidence_id)):
-        raise ValueError("invalid outcome, evidence ID or request key")
-    if expected_revision is not None and (outcome != "reported" or evidence_id.startswith("candidate:")
-                                          or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)):
-        raise ValueError("expected_revision requires a reported task run and a task revision")
+    if outcome not in OUTCOMES or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_key):
+        raise ValueError("invalid outcome or request key")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", evidence_id):
+        raise CompletionValidationError("INVALID_COMPLETION_EVIDENCE", evidence_message(outcome))
+    if expected_revision is not None:
+        if not re.fullmatch(REVISION_PATTERN, expected_revision):
+            raise CompletionValidationError("INVALID_COMPLETION_REVISION_FORMAT", REVISION_MESSAGE)
+        if outcome != "reported" or evidence_id.startswith("candidate:"):
+            raise CompletionValidationError(
+                "REVISION_REQUIRES_REPORTED_RUN",
+                "Only a reported task run accepts expected_revision. Omit it for other outcomes and candidates.",
+            )
 
     with tm.active_runtime().operation() as runtime, db._conn(runtime.database) as conn:
         conn.execute("BEGIN IMMEDIATE")

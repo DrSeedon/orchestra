@@ -1,5 +1,6 @@
 """Launch native workflows and confine their callbacks to the run roster."""
 
+import ast
 import asyncio
 import hmac
 import json
@@ -103,6 +104,10 @@ async def launch(req: WorkflowRequest, request: Request):
             if not source.is_file():
                 raise ValueError("not a workflow file")
             script = source.read_text(encoding="utf-8")
+        compile(script, "script.py", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    except SyntaxError as error:
+        reason = "return outside function" if error.msg == "'return' outside function" else "invalid syntax"
+        raise HTTPException(400, f"Workflow line {error.lineno or 1}: {reason}") from None
     except PermissionError as error:
         raise HTTPException(403, str(error)) from error
     except (OSError, ValueError) as error:
