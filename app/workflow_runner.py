@@ -20,11 +20,13 @@ EXPORTS = ("agent", "parallel", "pipeline", "phase", "log", "args", "RUN_ID", "S
            "render_template", "RenderedTemplate")
 
 
-async def execute(folder):
+async def execute(folder, workflow):
     script = folder / "script.py"
     sys.modules["orchestra_wf"] = sdk
     namespace = {name: getattr(sdk, name) for name in EXPORTS}
     namespace.update(__name__="__main__", __file__=str(script))
+    if workflow.request.get("workflow") == "council":
+        namespace.update(council_result=workflow.council_result, timeout_s=workflow.request["timeout_s"])
     code = compile(script.read_text(encoding="utf-8"), str(script), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
     result = eval(code, namespace)
     if inspect.isawaitable(result):
@@ -54,6 +56,9 @@ def persist(workflow, error, elapsed):
                   workers=workers, results=[asdict(result) for result in workflow.results],
                   turns_total=turns_total, turns_failed=turns_failed,
                   output_truncated=workflow.truncated or len(title) > 900 or len(table) + len(tail) > available)
+    if request.get("workflow") == "council":
+        output.update({key: request[key] for key in ("workflow", "release_revision", "sha256")})
+        output.update(workflow.council_result)
     atomic_write_json(workflow.folder / "results.json", output)
     atomic_write_json(workflow.folder / "manifest.json", dict(output, finished=True, complete=not error))
     return summary
@@ -70,9 +75,16 @@ async def run(folder):
     loop.add_signal_handler(signal.SIGTERM, main.cancel)
     error = None
     try:
-        os.chdir(sdk.CWD)
-        sys.path.insert(0, sdk.CWD)
-        await execute(folder)
+        council = request.get("workflow") == "council"
+        if council:
+            workflow.council_result = {"coverage_complete": False}
+            os.chdir(Path(__file__).resolve().parents[1])
+        else:
+            os.chdir(sdk.CWD)
+            sys.path.append(sdk.CWD)
+        await execute(folder, workflow)
+        if council and not workflow.council_result["coverage_complete"]:
+            raise sdk.WorkflowError("incomplete council coverage")
     except asyncio.CancelledError:
         error = "cancelled"
     except BaseException as exc:

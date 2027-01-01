@@ -23,6 +23,15 @@ logger = logging.getLogger(__name__)
 _locks = weakref.WeakValueDictionary()
 
 
+def council_source():
+    from app.restart_drain import _code_rev
+
+    source = (ROOT / ".orchestra/pipelines/default/workflows/council.py").read_bytes()
+    revision = os.environ.get("ORCHESTRA_BUILD_REV") or _code_rev() or "unknown"
+    return source.decode("utf-8"), dict(workflow="council", release_revision=revision,
+                                        sha256=hashlib.sha256(source).hexdigest())
+
+
 def lock(run_id):
     return _locks.setdefault(run_id, asyncio.Lock())
 
@@ -234,6 +243,8 @@ async def finish(run_id, job_id, status):
             result = dict(run, ok=False, error=run["status"], elapsed_s=None, phases=[], logs=[],
                           workers=list(roster.values()), results=[], output_truncated=False,
                           turns_total=None, turns_failed=None)
+            if run.get("workflow") == "council":
+                result["coverage_complete"] = False
             atomic_write_json(results_path, result)
             atomic_write_json(manifest_path, dict(result, finished=True, complete=False))
         elif not manifest_path.exists():

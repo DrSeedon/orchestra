@@ -9,6 +9,7 @@ import shlex
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -28,12 +29,15 @@ from app.mcp_proof import (
     ACP_MCP_TOKEN_HEADER, PROOF_HEADER, WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER,
     check_mcp_proof, issue_workflow_token,
 )
-from app.models import ALIASES, HUB_OPUS_MODELS, ensure_project_model_allowed
-from app.pipeline import get_role
+from app.models import (
+    ALIASES, HUB_OPUS_MODELS, MODELS, ensure_project_model_allowed, ensure_spawn_allowed,
+    get_model_spec, resolve_model,
+)
+from app.pipeline import get_role, validate_spawn
 from app.routes import bg
 from app.routes.system import _safe_file_target
 from app.runner.spool import atomic_write_json
-from app.tool_scoping import WORKFLOW_ROLES, parse_disabled_tools
+from app.tool_scoping import WORKFLOW_ROLES, parse_disabled_tools, validate_workflow_source
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 
@@ -41,6 +45,7 @@ router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 class WorkflowRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     description: str = Field(min_length=1, max_length=500, pattern=r"^[^\r\n]+$")
+    workflow: str = ""
     script: str = ""
     script_path: str = ""
     args: dict = Field(default_factory=dict)
@@ -50,9 +55,60 @@ class WorkflowRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_source(self):
-        if not self.description.strip() or bool(self.script.strip()) == bool(self.script_path.strip()):
-            raise ValueError("a goal and exactly one of script or script_path are required")
+        if not self.description.strip():
+            raise ValueError("a goal is required")
+        validate_workflow_source(self.workflow, self.script, self.script_path)
         return self
+
+
+class CouncilArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["A", "B", "C"]
+    brief: str
+    models: list[str] = Field(min_length=2, max_length=4)
+    repo_path: str = "."
+    hybrid: str = ""
+    synthesizer_seat: int = Field(default=-1, ge=-1)
+
+    @model_validator(mode="after")
+    def validate_council(self):
+        if not self.brief.strip() or len(self.brief.encode()) > 16 * 1024:
+            raise ValueError("brief must be nonempty and at most 16 KiB")
+        if "hybrid" in self.model_fields_set and (self.mode != "C" or not self.hybrid.strip()):
+            raise ValueError("hybrid must be nonempty and requires mode C")
+        if self.synthesizer_seat >= len(self.models):
+            raise ValueError("synthesizer_seat outside council")
+        if not self.repo_path.strip():
+            raise ValueError("empty repo_path")
+        try:
+            self.models = [resolve_model(model) for model in self.models]
+        except ValueError:
+            raise ValueError("unknown or retired council model") from None
+        if not all(model in MODELS for model in self.models) or len(set(self.models)) != len(self.models):
+            raise ValueError("council models must be registered and distinct")
+        # Use the underlying model family across accounts, Hub and native routes.
+        families = set()
+        for model in self.models:
+            name = get_model_spec(model).underlying_model or model
+            families.add(name.rsplit("/", 1)[-1].removeprefix("hub-").split("-", 1)[0].lower())
+        if len(families) != len(self.models):
+            raise ValueError("council requires distinct model families")
+        return self
+
+
+def council_args(req, parent, cwd):
+    args = CouncilArgs.model_validate(req.args)
+    if req.max_workers < len(args.models):
+        raise ValueError("max_workers must cover all council seats")
+    repo = project_path(parent, cwd / args.repo_path)
+    if not repo.is_dir():
+        raise ValueError("repo_path must be a directory")
+    pipeline = parent.get("pipeline") or "default"
+    validate_spawn(pipeline, parent.get("role") or "orchestrator", "worker")
+    for model in args.models:
+        ensure_project_model_allowed(model, parent["scope"], repo_path=str(repo))
+        ensure_spawn_allowed(model, role="worker", pipeline=pipeline, scope=parent["scope"])
+    return args.model_dump(exclude_unset=True) | {"repo_path": str(repo)}
 
 
 def parent_role(parent):
@@ -98,8 +154,11 @@ async def launch(req: WorkflowRequest, request: Request):
         cwd = project_path(parent, Path(parent["scope"]) / req.cwd)
         if not cwd.is_dir():
             raise ValueError("workflow cwd must exist")
-        script = req.script
-        if req.script_path:
+        script, args, provenance = req.script, req.args, {}
+        if req.workflow:
+            args = council_args(req, parent, cwd)
+            script, provenance = await asyncio.to_thread(runs.council_source)
+        elif req.script_path:
             source = project_path(parent, cwd / req.script_path)
             if not source.is_file():
                 raise ValueError("not a workflow file")
@@ -118,11 +177,11 @@ async def launch(req: WorkflowRequest, request: Request):
     folder.mkdir(mode=0o700, parents=True)
     state = dict(run_id=run_id, description=req.description, parent_session_id=parent["id"],
                  parent_name=parent["name"], scope=parent["scope"], max_workers=req.max_workers,
-                 created_at=datetime.now(timezone.utc).isoformat())
+                 created_at=datetime.now(timezone.utc).isoformat(), **provenance)
     (folder / "script.py").write_text(script, encoding="utf-8")
     atomic_write_json(
         folder / "request.json",
-        dict(state, args=req.args, cwd=str(cwd), timeout_s=req.timeout_s, script_path=req.script_path),
+        dict(state, args=args, cwd=str(cwd), timeout_s=req.timeout_s, script_path=req.script_path),
     )
     runs.save(run_id, "workers.json", {"workers": {}})
     config = {"workflow_run_id": run_id, "agent_workload": True, "cwd": str(runs.ROOT),

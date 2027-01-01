@@ -43,7 +43,9 @@ from app.cross_repo import cross_repo_note as _cross_repo_note
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
-from app.tool_scoping import NARROW_TOOL_ROLES, WORKFLOW_ROLES, parse_disabled_tools, role_tool_names
+from app.tool_scoping import (
+    NARROW_TOOL_ROLES, WORKFLOW_ROLES, parse_disabled_tools, role_tool_names, validate_workflow_source,
+)
 from app.tool_output_compactor import (
     TOOL_RESULTS,
     ToolResultUnavailable,
@@ -4620,14 +4622,22 @@ async def task_get(par: str, project: str = "") -> str:
 
 
 @mcp.tool()
-async def workflow_run(description: str, script: str = "", script_path: str = "",
+async def workflow_run(description: str = "", script: str = "", script_path: str = "",
                        args: dict | str | None = None, cwd: str = "",
-                       timeout_s: int = 3600, max_workers: int = 8) -> dict:
-    """Run Python with top-level await and Orchestra workers. Supply script OR project script_path.
+                       timeout_s: int = 3600, max_workers: int = 8, workflow: str = "") -> dict:
+    """Supply exactly one of workflow="council", inline Python script or project script_path.
+    Council args require mode A/B/C, brief and 2–4 distinct-family models. Optional repo_path,
+    hybrid (C audit only) and synthesizer_seat (zero-based, default -1). Python supports top-level await.
 
     See skill orchestra-workflow. Returns run_id, bg_job_id and results_path. Parent wakes on
     completion; cancel with bg_cancel(job_id=bg_job_id). No nested workflows or model fallback.
     """
+    try:
+        validate_workflow_source(workflow, script, script_path)
+    except ValueError as error:
+        raise ApiToolError(code="invalid_argument", message=str(error), status=400) from error
+    if workflow and not description:
+        description = "Council review"
     if isinstance(args, str):
         try:
             args = json.loads(args)
@@ -4636,7 +4646,7 @@ async def workflow_run(description: str, script: str = "", script_path: str = ""
     if args is not None and not isinstance(args, dict):
         raise ApiToolError(code="invalid_argument", message="args must be a JSON object")
     return await _api("POST", "/api/workflows/run", json={
-        "description": description, "script": script, "script_path": script_path,
+        "description": description, "script": script, "script_path": script_path, "workflow": workflow,
         "args": args or {}, "cwd": cwd, "timeout_s": timeout_s, "max_workers": max_workers,
     })
 

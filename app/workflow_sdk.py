@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import jsonschema
 
 from app import worker_templates
 from app.antigravity_acp import REQUEST_TOO_LARGE, is_acp_error_banner, is_request_too_large
@@ -301,8 +302,6 @@ def _submitted(receipt):
 
 
 def _parse(text, schema):
-    import jsonschema
-
     block = re.search(r"```(?:json)?\s*(.*?)```", text, re.S | re.I)
     try:
         data = json.loads(block[1] if block else text)
@@ -346,7 +345,6 @@ class WorkflowAgent:
             try:
                 async with asyncio.timeout(self.timeout):
                     if schema is not None:
-                        import jsonschema
                         jsonschema.validators.validator_for(schema).check_schema(schema)
                         prompt += "\nReturn only JSON matching this schema: " + json.dumps(schema)
                     for attempt in range(2):
@@ -357,6 +355,8 @@ class WorkflowAgent:
                             raise WorkflowError(REQUEST_TOO_LARGE)
                         if is_acp_error_banner(result.text):
                             raise WorkflowError(f"provider_error: {result.text.strip()}")
+                        if _workflow.request.get("workflow") == "council" and not result.text.strip():
+                            raise WorkflowError("empty council response")
                         if schema is None:
                             break
                         try:

@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Added** Built-in councils validate seats before launch and report round coverage. Workflow runners now protect SDK imports from project shadowing.
+
 - **Fixed** Anchored the `<worker-templates-index>` block regex to standalone opening and closing tag lines so inline prose mentions no longer truncate orchestrator system prompts or skew index fingerprints during reinjection.
 
 - **Added** Wave 0 brings bounded disk attribution in `disk_watch`, immutable `restart-canary-events.jsonl` records, proof query indexes, and `tool_errors_digest --cron`. Wave 1 adds four passive, zero-token `self_watch` collectors that run in shadow mode only.

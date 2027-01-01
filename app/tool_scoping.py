@@ -22,6 +22,14 @@ WORKFLOW_ROLES = frozenset({"orchestrator", "sub-orchestrator", "full-cycle"})
 NON_SPAWNING_WORKER_ROLES = frozenset({"worker", "specialist", "implementer", "reducer"})
 
 
+def validate_workflow_source(workflow: str, script: str, script_path: str) -> None:
+    if workflow and workflow != "council":
+        raise ValueError("unknown workflow, expected council")
+    sources = [value for value in (workflow, script, script_path) if value]
+    if len(sources) != 1 or not sources[0].strip():
+        raise ValueError("supply exactly one of workflow, script or script_path")
+
+
 def role_tool_names(names: set[str], role: str) -> set[str]:
     """Schema profiles reduce irrelevant management tools; policy still owns access.
 
