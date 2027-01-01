@@ -58,8 +58,8 @@ _INDEX_OPEN = "<worker-templates-index>\n"
 _INDEX_CLOSE = "\n</worker-templates-index>"
 _INDEX_HEADER = "## Worker templates"
 _INDEX_BLOCK_RE = re.compile(
-    r"\n*(<worker-templates-index>.*?</worker-templates-index>)",
-    re.DOTALL,
+    r"\n*(^<worker-templates-index>\n.*?\n</worker-templates-index>(?=\n|$))",
+    re.DOTALL | re.MULTILINE,
 )
 _INDEX_TAGS = ("<worker-templates-index>", "</worker-templates-index>")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")

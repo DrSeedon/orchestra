@@ -1079,6 +1079,100 @@ async def test_r3_defect4_mid_session_template_change_emits_compact_delta_only(t
     assert len(delivered) < 1000
 
 
+def test_index_block_anchored_against_inline_mentions_in_live_orchestrator_prompt(tmp_path):
+    """Regression: inline `<worker-templates-index>` prose must never truncate the prompt."""
+    scope = tmp_path / "proj"
+    _write(
+        scope / ".orchestra" / "worker-templates" / "demo.md",
+        _make_template_md(summary="Demo recipe", inputs=["item"], body="Run demo."),
+    )
+
+    built = pipeline.build_system_prompt("default", "orchestrator")
+    # Sanity-check the live prompt actually contains the inline prose mention and sections.
+    assert "`<worker-templates-index>`" in built
+    assert "Template evolution" in built
+    assert "<knowledge>" in built and "</knowledge>" in built
+    base = (
+        f"{built}\n\n"
+        "<overlay-context>\nSynthetic overlay section\n</overlay-context>\n\n"
+        "## Project knowledge base\n- [sample-topic](.orchestra/kb/sample.md)"
+    )
+    expected_fp = worker_templates.index_fingerprint(
+        scope=str(scope), pipeline="default", role="orchestrator", is_orchestrator=True
+    )
+    assert expected_fp
+
+    once = worker_templates.with_index_block(
+        base, scope=str(scope), pipeline="default", role="orchestrator", is_orchestrator=True
+    )
+    twice = worker_templates.with_index_block(
+        once, scope=str(scope), pipeline="default", role="orchestrator", is_orchestrator=True
+    )
+
+    assert len(twice) == len(once)
+    assert twice == once
+    assert worker_templates.index_block_fingerprint(once) == expected_fp
+    assert worker_templates.index_block_fingerprint(twice) == expected_fp
+
+    extracted = worker_templates.current_index_block(once)
+    assert extracted.startswith("<worker-templates-index>\n")
+    assert extracted.endswith("\n</worker-templates-index>")
+    assert "Template evolution" not in extracted
+    assert "<knowledge>" not in extracted
+    assert "<overlay-context>" not in extracted
+
+    for rendered in (once, twice):
+        assert "Template evolution" in rendered
+        assert "<knowledge>" in rendered and "</knowledge>" in rendered
+        assert "Project knowledge base" in rendered
+        assert "<overlay-context>\nSynthetic overlay section\n</overlay-context>" in rendered
+
+    assert worker_templates.strip_index_block(once) == base
+    assert worker_templates.strip_index_block(twice) == base
+
+
+def test_index_block_ignores_inline_open_and_close_tags_without_standalone_block():
+    prose_same_line = (
+        "Mention `<worker-templates-index>` and `</worker-templates-index>` inline in prose."
+    )
+    prose_multi_line = (
+        "First line mentions `<worker-templates-index>` inline.\n"
+        "Middle paragraph stays intact.\n"
+        "Last line mentions `</worker-templates-index>` inline."
+    )
+    for text in (prose_same_line, prose_multi_line):
+        assert worker_templates.current_index_block(text) == ""
+        assert worker_templates.index_block_fingerprint(text) == ""
+        assert worker_templates.strip_index_block(text) == text
+
+
+def test_index_block_standalone_positions_and_multiple_blocks():
+    block1 = "<worker-templates-index>\n## Worker templates\n- old — Old (a)\n</worker-templates-index>"
+    block2 = "<worker-templates-index>\n## Worker templates\n- new — New (b)\n</worker-templates-index>"
+
+    # Standalone at index 0 (no leading newline)
+    assert worker_templates.current_index_block(block1) == block1
+    assert worker_templates.strip_index_block(block1) == ""
+
+    # Standalone after blank line
+    with_prefix = f"Intro mentions `<worker-templates-index>` inline.\n\n{block1}"
+    assert worker_templates.current_index_block(with_prefix) == block1
+    assert worker_templates.strip_index_block(with_prefix) == (
+        "Intro mentions `<worker-templates-index>` inline."
+    )
+
+    # Standalone followed by another block preserves single blank line separator
+    with_following = f"Header\n\n{block1}\n\n<temporary-rules>\n- r1\n</temporary-rules>"
+    assert worker_templates.current_index_block(with_following) == block1
+    assert worker_templates.strip_index_block(with_following) == (
+        "Header\n\n<temporary-rules>\n- r1\n</temporary-rules>"
+    )
+
+    # Multiple standalone blocks stripped cleanly while prose survives
+    multi = f"Lead `<worker-templates-index>`\n\n{block1}\n\n{block2}"
+    assert worker_templates.strip_index_block(multi) == "Lead `<worker-templates-index>`"
+
+
 # ── 5. MCP spawn_worker integration & compact catalog size ────────────────
 
 
