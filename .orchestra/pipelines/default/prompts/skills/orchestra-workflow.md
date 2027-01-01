@@ -107,3 +107,4 @@ await editor.close()
 - `parallel` keeps order (`fail_fast=False` keeps failures; `True` cancels siblings); `max_concurrency` caps fan-out. `pipeline(items, fn)` is serial.
 - Follow `model-routing` for tasks/effort. `hubopus`/`hubsonnet` (Sonnet 5.6, `high`, Direct Relay) are studio-only. Report scope, `deny_hub`, relay, or quota blockers. Limit Opus to 5 single-threaded workers (no subagents) across workflows. Opus and workflow children cannot launch nested workflows.
 - `max_workers`: distinct workers (1–24). Run timeout 30–14400 s; agent `timeout` defaults to 1800 s. Clean workers archive unless `keep_branch=True`. Dirty/committed work is preserved without auto-merge.
+- Verify fan-out coverage: `if len(handled) != len(set(handled)) or set(handled) != set(expected): raise WorkflowError("input coverage mismatch")`

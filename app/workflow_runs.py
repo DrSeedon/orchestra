@@ -228,9 +228,26 @@ async def finish(run_id, job_id, status):
                 logger.exception("workflow cleanup failed for %s/%s", run_id, worker["name"])
         run.pop("cleanup_pending")
         folder = directory(run_id)
-        if not (folder / "results.json").exists():
+        results_path = folder / "results.json"
+        manifest_path = folder / "manifest.json"
+        if not results_path.exists():
             result = dict(run, ok=False, error=run["status"], elapsed_s=None, phases=[], logs=[],
-                          workers=list(roster.values()), results=[], output_truncated=False)
-            atomic_write_json(folder / "results.json", result)
-            atomic_write_json(folder / "manifest.json", dict(result, finished=True, complete=False))
+                          workers=list(roster.values()), results=[], output_truncated=False,
+                          turns_total=None, turns_failed=None)
+            atomic_write_json(results_path, result)
+            atomic_write_json(manifest_path, dict(result, finished=True, complete=False))
+        elif not manifest_path.exists():
+            loaded = json.loads(results_path.read_text(encoding="utf-8"))
+            entries = loaded.get("results")
+            is_entries_list = isinstance(entries, list)
+            turns_total = len(entries) if is_entries_list else None
+            turns_failed = (
+                sum(1 for entry in entries if not entry.get("ok"))
+                if is_entries_list and all(isinstance(entry, dict) for entry in entries)
+                else None
+            )
+            manifest = dict(loaded, finished=True, complete=bool(loaded.get("ok")))
+            manifest.setdefault("turns_total", turns_total)
+            manifest.setdefault("turns_failed", turns_failed)
+            atomic_write_json(manifest_path, manifest)
         save(run_id, "state.json", run)

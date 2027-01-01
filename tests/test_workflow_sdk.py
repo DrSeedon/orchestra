@@ -435,3 +435,112 @@ async def test_deep_research_mock_grading_template(run_research_template, api, o
     assert api.calls.count(("POST", "send")) == 1
     assert manifest["results"][0]["data"] == marks
     assert manifest["logs"][-1].endswith("Mock score (0–100) 90")
+
+
+@pytest.mark.parametrize("outcomes,expected_total,expected_failed", [
+    ([True, False, True], 3, 1),
+    ([False, False], 2, 2),
+    ([True, True], 2, 0),
+    ([], 0, 0),
+])
+def test_persist_records_turn_counts_and_footer_survives_3000_char_tail(
+    api, outcomes, expected_total, expected_failed,
+):
+    workflow = api.workflow
+    workflow.results = [sdk.WorkflowResult(ok=ok, worker_name=f"w{i}") for i, ok in enumerate(outcomes)]
+    workflow.logs = [f"line-{i}: " + ("x" * 120) for i in range(90)]
+    assert len("\n".join(workflow.logs)) > 8000
+
+    summary = workflow_runner.persist(workflow, None, 1.25)
+    assert len(summary) <= 8000
+    tail = summary[-3000:]
+    expected_line = f"SDK turns failed: {expected_failed}/{expected_total}"
+    location_line = f"Full structured results saved to: {workflow.folder / 'results.json'}"
+    assert expected_line in tail
+    assert location_line in tail
+    assert tail.index(expected_line) < tail.index(location_line)
+    assert summary.endswith(location_line + "\n")
+
+    for name in ("results.json", "manifest.json"):
+        payload = json.loads((workflow.folder / name).read_text(encoding="utf-8"))
+        assert payload["ok"] is True
+        assert payload["turns_total"] == expected_total
+        assert payload["turns_failed"] == expected_failed
+    manifest = json.loads((workflow.folder / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["finished"] is True and manifest["complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_persist_counts_failed_turn_even_after_successful_retry(api):
+    api.states = ["FAILED_BEFORE_SUBMIT", "SUBMITTED"]
+    with pytest.raises(sdk.WorkflowError):
+        await sdk.agent("attempt 1", model="hubneon")
+    retry = await sdk.agent("attempt 2", model="hubneon")
+    assert retry.ok is True
+    summary = workflow_runner.persist(api.workflow, None, 0.5)
+    assert "SDK turns failed: 1/2" in summary[-3000:]
+    for name in ("results.json", "manifest.json"):
+        payload = json.loads((api.workflow.folder / name).read_text(encoding="utf-8"))
+        assert payload["ok"] is True
+        assert payload["turns_total"] == 2
+        assert payload["turns_failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_finish_recovery_missing_results_writes_unknown_turn_counts(tmp_path, monkeypatch):
+    from app import workflow_runs as runs
+    from app.routes import bg
+
+    monkeypatch.setattr(bg, "WORKFLOW_RUNS_DIR", tmp_path)
+    run_id = "wf-1234567890"
+    folder = tmp_path / run_id
+    folder.mkdir()
+    runs.save(run_id, "state.json", {"run_id": run_id, "bg_job_id": "job-1", "status": "active"})
+    runs.save(run_id, "workers.json", {"workers": {}})
+
+    await runs.finish(run_id, "job-1", "failed")
+    for name in ("results.json", "manifest.json"):
+        payload = json.loads((folder / name).read_text(encoding="utf-8"))
+        assert payload["ok"] is False
+        assert payload["turns_total"] is None
+        assert payload["turns_failed"] is None
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["finished"] is True and manifest["complete"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing,expected_complete,expected_total,expected_failed", [
+    (
+        {"ok": True, "results": [{"ok": True}, {"ok": False}, {"ok": True}]},
+        True, 3, 1,
+    ),
+    (
+        {"ok": True, "results": [{"ok": True}, {"ok": False}], "turns_total": 5, "turns_failed": 2},
+        True, 5, 2,
+    ),
+    (
+        {"ok": False, "results": [], "turns_total": None, "turns_failed": None},
+        False, None, None,
+    ),
+])
+async def test_finish_recovery_torn_pair_synthesizes_manifest(
+    tmp_path, monkeypatch, existing, expected_complete, expected_total, expected_failed,
+):
+    from app import workflow_runs as runs
+    from app.routes import bg
+
+    monkeypatch.setattr(bg, "WORKFLOW_RUNS_DIR", tmp_path)
+    run_id = "wf-abcdef0123"
+    folder = tmp_path / run_id
+    folder.mkdir()
+    runs.save(run_id, "state.json", {"run_id": run_id, "bg_job_id": "job-2", "status": "active"})
+    runs.save(run_id, "workers.json", {"workers": {}})
+    (folder / "results.json").write_text(json.dumps(existing), encoding="utf-8")
+    assert not (folder / "manifest.json").exists()
+
+    await runs.finish(run_id, "job-2", "completed")
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["finished"] is True
+    assert manifest["complete"] is expected_complete
+    assert manifest["turns_total"] == expected_total
+    assert manifest["turns_failed"] == expected_failed

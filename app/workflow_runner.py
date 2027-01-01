@@ -41,14 +41,18 @@ def persist(workflow, error, elapsed):
             f"{worker['branch']} {worker['head']} {'kept' if worker['kept'] else 'archived'}"
             for worker in workers]
     tail = "\n".join(workflow.logs)
-    location = f"\nFull structured results saved to: {workflow.folder / 'results.json'}\n"
+    turns_total = len(workflow.results)
+    turns_failed = sum(1 for result in workflow.results if not result.ok)
+    footer = (f"\nSDK turns failed: {turns_failed}/{turns_total}\n"
+              f"Full structured results saved to: {workflow.folder / 'results.json'}\n")
     table = title[:900] + "\n".join(rows) + "\n"
-    available = 8000 - len(location)
+    available = max(0, 8000 - len(footer))
     budget = max(0, available - len(table))
-    summary = table[:available] + (tail[-budget:] if budget else "") + location
+    summary = table[:available] + (tail[-budget:] if budget else "") + footer
     output = dict(run_id=request["run_id"], description=request["description"], ok=not error,
                   error=error, elapsed_s=round(elapsed, 3), phases=workflow.phases, logs=list(workflow.logs),
                   workers=workers, results=[asdict(result) for result in workflow.results],
+                  turns_total=turns_total, turns_failed=turns_failed,
                   output_truncated=workflow.truncated or len(title) > 900 or len(table) + len(tail) > available)
     atomic_write_json(workflow.folder / "results.json", output)
     atomic_write_json(workflow.folder / "manifest.json", dict(output, finished=True, complete=not error))

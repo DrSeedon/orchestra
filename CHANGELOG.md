@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Added** Workflow results, manifests, and wake footers now report `turns_total` and `turns_failed` (`SDK turns failed: K/N` reserved ahead of the results path so it survives 3,000-character tail truncation), with unknown counts (`null`) on missing-results recovery and torn-pair `manifest.json` synthesis when `results.json` already exists.
+
 - **Fixed** `build_overlay_prompt_block()` now reserves the truncation notice inside the character budget so truncated overlay context blocks never exceed `MAX_OVERLAY_PROMPT_CHARS`, including at exact boundaries, across section headers, and for small caps.
 
 - **Fixed** MCP rejects ambiguous revision and destructive flag inputs before parsing, suggests available tool names, and explains completion errors without exposing submitted values. Invalid workflow scripts fail before a run is created.
