@@ -83,7 +83,7 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
   subscription OAuth residential-proxy egress gate, environment sanitization,
   worker shell proxy exclusion and permanent-ban circuit breaker owned by
   `app/provider_safety.py`.
-- Route watchers, `*-cron`/`*-watch*`, summaries and alerts outside SkillCache
+- Route watchers, `*-cron`/`*-watch*`, summaries and alerts
   only to local `gpt-6-luna` (`luna`). Keep complex or engineering work off
   `luna` and `sol`/`astra` off crons. Local `sol` is manual-only
   (`MANUAL_ONLY_MODEL_IDS`) and unavailable to workers.
@@ -130,9 +130,6 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
 - For images and design use Hub first (`hubsol` + `gpt-image-2`, 2026-10-22),
   with paid generators only as fallback. Pause Claude Code CLI upgrades until the
   owner decides. Continue Codex CLI upgrades (2026-10-31).
-- Use SkillCache (`orch-capsule-run` / `capsule_run`) for repeated chains of at
-  least five network/MCP/API steps or critical invariants. Test counterexamples
-  with `qualify`. Skip one-step checks, creative work and dialogue (2026-11-20).
 
 ## Engineering and data
 

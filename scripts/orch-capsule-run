@@ -299,6 +299,16 @@ def _pick_cli_grant(config: dict, scope: str) -> str | None:
     return None
 
 
+def _record_cli_usage(action: str, *, skill: str | None = None, status: str | None = None) -> None:
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from app.skillcache.usage import record_invocation
+        record_invocation("cli", action, origin="cli", skill=skill, status=status)
+    except Exception:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(prog="orch-capsule-run")
     parser.add_argument("action", choices=("run", "continue", "qualify", "list", "describe", "exec"))
@@ -358,6 +368,7 @@ def main():
                     "digest": r[4],
                     "created_at": r[5],
                 })
+            _record_cli_usage("list", status="ok")
             return {"capsules": capsules, "active_count": sum(1 for c in capsules if c["status"] == "active")}
 
         if args.action == "describe":
@@ -372,14 +383,17 @@ def main():
                         "required_bindings": {k: v["required_fields"] for k, v in req_meta.items()},
                         "cli_example": f"orch-capsule-run describe {sk}",
                     }
+                _record_cli_usage("describe", status="ok")
                 return {"skills": items}
             if skill_arg not in MANIFESTS:
+                _record_cli_usage("describe", skill=skill_arg, status="unknown_skill")
                 return {"status": "unknown_skill", "skill": skill_arg, "available": sorted(MANIFESTS)}
             mf = MANIFESTS[skill_arg]
             req_meta = _request_bindings_meta(mf, TYPES)
             defaults = _default_bindings(skill_arg)
             mcp_ex = _mcp_examples(skill_arg, mf)
             cli_payload = json.dumps(defaults, separators=(",", ":"), ensure_ascii=False)
+            _record_cli_usage("describe", skill=skill_arg, status="ok")
             return {
                 "skill": skill_arg,
                 "intent": mf["intent"],
@@ -396,20 +410,25 @@ def main():
 
         # args.action == "exec" — zero-disk-write read-only execution over in-memory SQLite + PrivateStore
         if not skill_arg:
+            _record_cli_usage("exec", status="invalid_request")
             return {"status": "invalid_request", "error": "exec requires <skill>", "available": sorted(MANIFESTS), "_exit_code": 2}
         if skill_arg not in MANIFESTS:
+            _record_cli_usage("exec", skill=skill_arg, status="unknown_skill")
             return {"status": "unknown_skill", "skill": skill_arg, "available": sorted(MANIFESTS), "_exit_code": 2}
         mf = MANIFESTS[skill_arg]
         bindings, err = _normalize_and_validate_exec_input(skill_arg, mf, TYPES, args.input_json)
         if err is not None:
             err["_exit_code"] = 2
+            _record_cli_usage("exec", skill=skill_arg, status=err.get("status"))
             return err
         scope = args.scope or "vps"
         secret = os.environ.get("ORCHESTRA_SKILLCACHE_RECEIPT_KEY", "")
         if len(secret) < 32:
+            _record_cli_usage("exec", skill=skill_arg, status="unavailable")
             return {"status": "unavailable", "error": "ORCHESTRA_SKILLCACHE_RECEIPT_KEY missing or < 32 bytes", "_exit_code": 1}
         principal = _pick_cli_grant(config, scope)
         if not principal:
+            _record_cli_usage("exec", skill=skill_arg, status="revoked")
             return {"status": "revoked", "error": f"No host grant provisioned for scope '{scope}'", "_exit_code": 1}
 
         import sqlite3
@@ -486,6 +505,7 @@ def main():
         )).handle(request)
         if report.get("status") not in ("complete", "your_steps", "needs_bindings", "active"):
             report["_exit_code"] = 2 if report.get("status") == "invalid_request" else 1
+        _record_cli_usage("exec", skill=skill_arg, status=report.get("status"))
         return report
 
     if args.action == "qualify":
@@ -501,36 +521,49 @@ def main():
         if not args.scope or skill_arg not in MANIFESTS or not config:
             parser.error("qualify requires host provisioning, --scope and --skill")
         version = qualify(registry(config), args.scope, MANIFESTS[skill_arg])
+        _record_cli_usage("qualify", skill=skill_arg, status="active")
         return {"status": "active", "digest": version}
 
     # Strict MCP / proof-gated HTTP path for `run` and `continue`
     sid = os.getenv("ORCHESTRA_SESSION_ID", "")
     proof = os.getenv("ORCHESTRA_MCP_PROOF", "")
     if not sid or not proof:
+        _record_cli_usage(args.action, status="revoked")
         return {"status": "revoked"}
     raw = sys.stdin.buffer.read(524289)
     if len(raw) > 524288:
+        _record_cli_usage(args.action, status="invalid_request")
         return {"status": "invalid_request"}
     try:
         request = json.loads(raw)
         if not isinstance(request, dict) or request.get("action", args.action) != args.action:
+            _record_cli_usage(args.action, status="invalid_request")
             return {"status": "invalid_request"}
         request["action"] = args.action
     except (ValueError, RecursionError):
+        _record_cli_usage(args.action, status="invalid_request")
         return {"status": "invalid_request"}
+    req_skill = request.get("skill") if isinstance(request.get("skill"), str) else None
     endpoint = os.getenv("ORCHESTRA_URL", "http://127.0.0.1:8888")
     target = urlsplit(endpoint)
     if (target.scheme != "http" or target.hostname not in {"127.0.0.1", "::1"} or target.username
             or target.path not in {"", "/"} or target.query or target.fragment):
+        _record_cli_usage(args.action, skill=req_skill, status="revoked")
         return {"status": "revoked"}
     headers = {"Content-Type": "application/json", "X-Orchestra-Session-Id": sid, "X-Orchestra-Mcp-Proof": proof}
     req = Request(endpoint.rstrip("/") + "/api/skillcache/capsule-run", data=json.dumps(request).encode(), headers=headers)
     try:
         with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=75) as response:
-            return json.loads(response.read(2097153))
+            reply = json.loads(response.read(2097153))
+            reply_status = reply.get("status") if isinstance(reply, dict) and isinstance(reply.get("status"), str) else None
+            _record_cli_usage(args.action, skill=req_skill, status=reply_status)
+            return reply
     except HTTPError as exc:
-        return {"status": "revoked" if exc.code in (401, 403) else "unavailable"}
+        st = "revoked" if exc.code in (401, 403) else "unavailable"
+        _record_cli_usage(args.action, skill=req_skill, status=st)
+        return {"status": st}
     except (URLError, OSError, ValueError):
+        _record_cli_usage(args.action, skill=req_skill, status="unavailable")
         return {"status": "unavailable"}
 
 

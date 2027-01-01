@@ -1010,10 +1010,11 @@ def build_overlay_prompt_block(
 def skillcache_hints(scope: str, session_id: str, role: str, runtime: str, disabled_tools) -> str:
     """List the exact active intents granted to this role and runtime."""
     if (runtime not in {"claude", "codex", "antigravity"} or role in {"reader", "reviewer"}
-            or "capsule_run" in disabled_tools or not os.environ.get("ORCHESTRA_SKILLCACHE_CONFIG")):
+            or "capsule_run" in disabled_tools or not os.environ.get("ORCHESTRA_SKILLCACHE_CONFIG", "").strip()):
         return ""
     from app.skillcache import service
     from app.skillcache.pilots import MANIFESTS
+    from app.skillcache.usage import record_invocation
 
     try:
         config = service.settings()
@@ -1029,6 +1030,7 @@ def skillcache_hints(scope: str, session_id: str, role: str, runtime: str, disab
             if row:
                 entries.append(f"- `{skill}` / `{intent}` — {MANIFESTS[skill]['description']}")
         if entries:
+            record_invocation("hints", "emit", origin="hints")
             return ("## SkillCache\nUse capsule_run only when the request matches an exact read-only intent. "
                     "For unavailable capsules, follow the original skill.\n" + "\n".join(entries))
     except Exception as exc:

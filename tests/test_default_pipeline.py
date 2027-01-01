@@ -695,10 +695,10 @@ def test_unhobbling_pr3_clean_prompts_no_ghosts_or_duplicates():
             f"{path}: ALL-CAPS booster remained"
         )
 
-    # SkillCache appears exactly once (via base.md <skillcache>) in assembled prompts
+    # SkillCache default advertising removed (PR 3 sunset)
     for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
         assembled = P.build_system_prompt(PIPELINE, role)
-        assert assembled.count("<skillcache>") == 1, role
+        assert "<skillcache>" not in assembled, role
         assert "<skillcache-governance>" not in assembled, role
 
     # No banned local sol worker recommendation in orchestrator / model-routing

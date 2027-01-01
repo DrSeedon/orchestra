@@ -435,6 +435,10 @@ def _guard_raw_arguments(tool, arguments: dict) -> None:
                                details={"field": "expected_revision"})
 
 
+def _skillcache_enabled() -> bool:
+    return bool(os.environ.get("ORCHESTRA_SKILLCACHE_CONFIG", "").strip())
+
+
 class OrchestraMCP(FastMCP):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -449,6 +453,8 @@ class OrchestraMCP(FastMCP):
             offered.discard("complete_task")
         if "restart_orchestra" in offered and not _is_orchestra_orchestrator_caller():
             offered.discard("restart_orchestra")
+        if "capsule_run" in offered and not _skillcache_enabled():
+            offered.discard("capsule_run")
         return offered
 
     async def list_tools(self):
@@ -934,8 +940,29 @@ async def skill_resource(name: str) -> str:
 @mcp.tool()
 async def capsule_run(request: dict[str, Any]) -> dict:
     """Run or continue a qualified read-only capsule for the active turn."""
-    result = await _api("POST", "/api/skillcache/capsule-run", json=request, timeout=75)
-    return result if isinstance(result, dict) else {"status": "unavailable"}
+    action = request.get("action") if isinstance(request, dict) else None
+    skill = request.get("skill") if isinstance(request, dict) else None
+    status: str | None = None
+    try:
+        result = await _api("POST", "/api/skillcache/capsule-run", json=request, timeout=75)
+        reply = result if isinstance(result, dict) else {"status": "unavailable"}
+        status = reply.get("status") if isinstance(reply.get("status"), str) else None
+        return reply
+    except Exception:
+        status = "error"
+        raise
+    finally:
+        try:
+            from app.skillcache.usage import record_invocation
+            record_invocation(
+                "mcp",
+                action if isinstance(action, str) else "capsule_run",
+                origin="mcp",
+                skill=skill if isinstance(skill, str) else None,
+                status=status,
+            )
+        except Exception:
+            pass
 
 
 def _tool_names_for_access_mode(names: set[str], mode: str) -> set[str]:

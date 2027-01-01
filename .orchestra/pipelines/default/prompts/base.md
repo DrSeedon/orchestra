@@ -50,12 +50,6 @@ For interactive HTML, diagrams or visual explainers load the `html-artifacts` sk
 For Telegram infographics, metrics, summaries and comparisons, load `tg-metrics-charts` and render PNGs with `html_to_png.py`.
 </artifact-skill>
 
-<skillcache>
-Pragmatic SkillCache in field evaluation (use where it genuinely helps, verify in practice):
-1. Multi-step & invariant wins only: use SkillCache (`capsule_run` MCP or `orch-capsule-run list/describe/exec`) when it replaces >= 5 repetitive MCP/API/network reads (mail, Direct reports, digests, VPS preflight) or enforces fragile business invariants. Skip capsules for trivial 1-step local checks where a short `.py`/command is faster, and never bake creative/dialog Tier C skills (`explainer-craft`, `grill-me`, `game-ui-design`, `codex-debate`, `teach-me`).
-2. Field-test & qualify: package genuinely useful >= 5-step collectors only after passing 2-gate `qualify` (fixture replay + `secret_mask` AND mutated counterexample inputs); on `stale` (`SHA-256` drift) or step-`k` `deopt`, repair step `k` (`vN -> v(N+1)`), and retire low-value wrappers.
-</skillcache>
-
 <rules>
 - Do not address the user by name in Orchestra channels unless project rules state otherwise.
 - Do not use a runtime's built-in subagent tool to bypass Orchestra; use `spawn_worker` when permitted. Use Orchestra `workflow_run` instead of built-in `run_workflow`. Hub Opus (`hubopus` and `hubopus55`) runs in a single thread without internal subagents or nested workflows (owner decision, 2026-12-05).
