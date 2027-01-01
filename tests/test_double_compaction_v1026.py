@@ -85,7 +85,12 @@ async def compact(s, monkeypatch, *, tokens=104_899, calls=1, fail=False):
         s._backend = ack
         return ack
 
-    monkeypatch.setattr(s, "_make_backend", lambda: summary)
+    def make_summary_backend(*_a, **kwargs):
+        assert kwargs.get("fork_session") is True
+        assert kwargs.get("resume_session_id") == "old-native"
+        return summary
+
+    monkeypatch.setattr(s, "_make_backend", make_summary_backend)
     monkeypatch.setattr(s, "_ensure_backend", fresh_backend)
     return await s.compact()
 
