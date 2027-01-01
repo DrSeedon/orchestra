@@ -500,7 +500,7 @@ _SESSION_SELECT = """SELECT sessions.*, COALESCE((
 
 
 def _ensure_always_on_schema(connection: sqlite3.Connection) -> None:
-    """Online, additive migration; never changes the offline schema version."""
+    """Apply the shared additive schema, including proof indexes, without a version bump."""
     columns = {row[1] for row in connection.execute("PRAGMA table_info(mailbox)")}
     if "idempotency_key" not in columns:
         connection.execute("ALTER TABLE mailbox ADD COLUMN idempotency_key TEXT")

@@ -135,8 +135,11 @@ def digest(args):
     end = watch.utc(args.now_utc) if args.now_utc else dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     start = end - dt.timedelta(hours=args.window_hours)
     apply = args.apply and not args.dry_run
+    cron = args.cron and not args.dry_run
     replayed = None
-    with watch.state_file(args.state, apply) as state:
+    with watch.state_file(args.state, apply or cron) as state:
+        if cron and state.get("pending"):
+            raise RuntimeError("unresolved direct delivery")
         # Replay the identical window/body after a lost acceptance response.
         if apply and state.get("pending"):
             pending = state["pending"]
@@ -149,8 +152,13 @@ def digest(args):
             with watch.database(args.db) as db:
                 counts = collect(db, start, end)
             entries, active = qualifying(*counts, state.get("reported", {}))
+            next_state = dict(end=end.isoformat(), reported=active)
+            if cron:
+                # cron_command owns delivery. Persist only after writing its input.
+                print(markdown(entries, start, end) if entries else "NO_QUALIFYING_CLUSTERS", flush=True)
+                watch.save(args.state, next_state)
+                return
             if apply:
-                next_state = dict(end=end.isoformat(), reported=active)
                 if entries:
                     payload = dict(scope=str(watch.ROOT), wake=True, message=markdown(entries, start, end),
                                    delivery_id=watch.delivery_id("tool_errors", start.isoformat()))
@@ -159,11 +167,15 @@ def digest(args):
                     watch.send(args, watch.OWNER, payload)
                 watch.save(args.state, next_state)
     if replayed and not entries:
-        print(json.dumps(replayed["entries"], ensure_ascii=False) if args.json else replayed["payload"]["message"])
-    elif not entries:
+        entries = replayed["entries"]
+    if not entries:
         print("NO_QUALIFYING_CLUSTERS")
     elif args.json:
         print(json.dumps(entries, ensure_ascii=False))
+    elif apply:
+        # The API already accepted the digest. Echoing its heading would also
+        # trigger a cron_command watching stdout, including on pending replay.
+        print("TOOL_ERRORS_DIGEST_SENT")
     else:
         print(markdown(entries, start, end))
 
@@ -171,11 +183,16 @@ def digest(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     watch.common_args(parser, "tool_errors_digest_state.json")
+    parser.add_argument("--cron", action="store_true",
+                        help="print Markdown for cron_command and remember reported clusters without HTTP delivery")
     parser.add_argument("--window-hours", type=watch.positive, default=72)
     parser.add_argument("--now-utc")
     parser.add_argument("--json", action="store_true")
     try:
-        digest(parser.parse_args(argv))
+        args = parser.parse_args(argv)
+        if args.cron and (args.apply or args.json):
+            parser.error("--cron cannot be combined with --apply or --json")
+        digest(args)
         return 0
     except Exception as exc:
         print(f"TOOL_ERRORS_DIGEST_ERROR: {type(exc).__name__}", file=sys.stderr)

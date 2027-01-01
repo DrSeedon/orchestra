@@ -814,6 +814,10 @@ CREATE TRIGGER sessions_id_required_update
         BEGIN SELECT RAISE(ABORT, 'sessions.id must be non-empty'); END;
 
 -- Always-on additive schema (also applied to existing version-3 databases).
+CREATE INDEX IF NOT EXISTS idx_merge_operations_finished
+ ON merge_operations(finished_at) WHERE state = 'SUCCEEDED';
+CREATE INDEX IF NOT EXISTS idx_review_receipts_completed ON review_receipts(completed_at);
+
 CREATE TABLE IF NOT EXISTS timers (
  id TEXT PRIMARY KEY, recipient TEXT NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL,
  body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active', next_due_at REAL NOT NULL,

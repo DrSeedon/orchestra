@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ REPEAT_SECONDS = {"warn": 24 * 3600, "high": 6 * 3600, "crit": 3600}
 # Usage must fall this many points below a threshold before the level drops back.
 HYSTERESIS_PCT = 2
 HISTORY_SECONDS = 72 * 3600
+ATTRIBUTION_TTL = 24 * 3600
 # The growth rate needs a sample at least this old; a shorter window is mostly noise
 # (the nightly backup alone takes ~10 GB for a few minutes).
 RATE_MIN_SPAN_SECONDS = 6 * 3600
@@ -95,8 +97,18 @@ def _read_state(path: Path) -> dict[str, Any]:
         number = _number(raw.get(key))
         if number is not None:
             state[key] = number
+    for key in ("dir_rotation", "consecutive_unattributed"):
+        value = raw.get(key)
+        if type(value) is int and value >= 0:
+            state[key] = value
+    attr = raw.get("last_attribution")
+    if (isinstance(attr, dict) and isinstance(attr.get("at"), str)
+            and isinstance(attr.get("fresh"), bool)
+            and all(isinstance(attr.get(key), list) and all(isinstance(v, str) for v in attr[key])
+                    for key in ("timed_out_dirs", "cached_top"))):
+        state["last_attribution"] = attr
     history = []
-    for sample in raw.get("history") or []:
+    for sample in raw.get("history") if isinstance(raw.get("history"), list) else []:
         if isinstance(sample, list) and len(sample) == 2:
             ts, avail = _number(sample[0]), _number(sample[1])
             if ts is not None and avail is not None:
@@ -133,30 +145,74 @@ def _save_state(paths: list[Path], state: dict[str, Any]) -> str | None:
     return "; ".join(errors) or "no state path"
 
 
-def top_consumers(dirs: list[str], budget_seconds: float, limit: int) -> list[str]:
-    """Largest direct children of `dirs` by allocated bytes, within a time budget."""
+def _measure_consumers(
+    dirs: list[str], budget_seconds: float, limit: int,
+) -> tuple[list[str], list[str], list[str]]:
+    """Share the remaining deadline, redistributing unused time to later roots."""
     sizes: list[tuple[int, str]] = []
+    failed, notes = [], []
     deadline = time.monotonic() + budget_seconds
-    for directory in dirs:
-        left = deadline - time.monotonic()
-        if left <= 1:
-            sizes.append((-1, f"{directory}: не измерено, кончилось время"))
+    for index, directory in enumerate(dirs):
+        timeout = (deadline - time.monotonic()) / (len(dirs) - index)
+        if timeout <= 0:
+            failed.append(directory)
+            notes.append(f"  {directory}: не измерено, кончилось время")
             continue
         try:
             done = subprocess.run(
                 ["nice", "-n", "15", "ionice", "-c3", "du", "-x", "-B1", "-d1", directory],
-                capture_output=True, text=True, timeout=left,
+                capture_output=True, text=True, errors="replace", timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired):
-            sizes.append((-1, f"{directory}: не измерено, du не уложился"))
+            failed.append(directory)
+            notes.append(f"  {directory}: не измерено, du не уложился")
+            continue
+        if done.returncode != 0:
+            failed.append(directory)
+            notes.append(f"  {directory}: не измерено, код du {done.returncode}")
             continue
         for line in done.stdout.splitlines():
             size, _, path = line.partition("\t")
             if path and path != directory and size.isdigit():
                 sizes.append((int(size), path))
-    measured = sorted((item for item in sizes if item[0] >= 0), reverse=True)[:limit]
-    notes = [text for size, text in sizes if size < 0]
-    return [f"  {_gib(size)} {path}" for size, path in measured] + [f"  {n}" for n in notes]
+    measured = sorted(sizes, reverse=True)[:limit]
+    return [f"  {_gib(size)} {path}" for size, path in measured], failed, notes
+
+
+def top_consumers(dirs: list[str], budget_seconds: float, limit: int) -> list[str]:
+    """Largest direct children and measurement diagnostics for standalone callers."""
+    top, _, notes = _measure_consumers(dirs, budget_seconds, limit)
+    return top + notes
+
+
+def _attribute(args: argparse.Namespace, now: float, state: dict) -> list[str]:
+    dirs = args.top_dir
+    start = state["dir_rotation"] % len(dirs)
+    state["dir_rotation"] = (start + 1) % len(dirs)
+    top, failed, notes = _measure_consumers(dirs[start:] + dirs[:start], args.top_seconds, args.top_limit)
+    fresh = bool(top)
+    at = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    lines = []
+    if fresh:
+        state["consecutive_unattributed"] = 0
+        lines.append("Крупнее всего:")
+    else:
+        state["consecutive_unattributed"] += 1
+        previous = state.get("last_attribution")
+        if previous and previous["cached_top"]:
+            try:
+                age = now - datetime.fromisoformat(previous["at"]).timestamp()
+            except (ValueError, OverflowError, OSError):
+                age = float("inf")
+            if 0 <= age <= ATTRIBUTION_TTL:
+                # A fallback must never renew its own lease.
+                at = previous["at"]
+                top = previous["cached_top"][:args.top_limit]
+                lines.append(f"Крупнее всего (кэш от {at}):")
+    state["last_attribution"] = {
+        "at": at, "fresh": fresh, "timed_out_dirs": failed, "cached_top": top,
+    }
+    return lines + top + notes
 
 
 def check(args: argparse.Namespace, now: float | None = None) -> tuple[list[str], dict]:
@@ -193,6 +249,13 @@ def check(args: argparse.Namespace, now: float | None = None) -> tuple[list[str]
     else:
         reason = ""
 
+    new_state = {
+        "level": level, "last_raw": raw, "history": history, "saved_at": now,
+        "dir_rotation": state.get("dir_rotation", 0),
+        "consecutive_unattributed": state.get("consecutive_unattributed", 0),
+    }
+    if "last_attribution" in state:
+        new_state["last_attribution"] = state["last_attribution"]
     lines: list[str] = []
     if reason:
         where = (
@@ -213,16 +276,10 @@ def check(args: argparse.Namespace, now: float | None = None) -> tuple[list[str]
                 text += f"; за сутки свободного места больше на {_gib(-rate)}"
             lines.append(text)
             if args.top_dir:
-                consumers = top_consumers(args.top_dir, args.top_seconds, args.top_limit)
-                if consumers:
-                    lines.append("Крупнее всего:")
-                    lines.extend(consumers)
+                lines.extend(_attribute(args, now, new_state))
         last_alert = now
 
-    new_state = {
-        "level": level, "last_raw": raw, "last_alert_at": last_alert,
-        "history": history, "saved_at": now,
-    }
+    new_state["last_alert_at"] = last_alert
     error = _save_state(state_paths, new_state)
     if error and lines:
         lines.append(f"(состояние сторожа не записано: {error})")

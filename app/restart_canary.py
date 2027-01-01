@@ -1,6 +1,7 @@
 """One bounded observation window per web generation. No provider or Git operations."""
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from collections import deque
 from contextlib import closing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +22,7 @@ HEALTH_URL = "http://127.0.0.1:8888/api/health"
 WINDOW = 150
 POLL = 5
 MCP_TIMEOUT = 20
+EVENT_LIMIT = 5000
 # The provider can return an ordinary assistant message, even on a "successful"
 # turn. Only match the standalone banner or its structured field diagnostic.
 _INVALID_ARGUMENT = re.compile(
@@ -187,6 +190,68 @@ def _publish(path, signal):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def _append_event(path: Path, signal: dict) -> None:
+    # Reuse the files-backend reader, without invoking Git during startup.
+    from app.task_store import TaskStore
+
+    root = Path(__file__).resolve().parents[1]
+    event = {
+        "at": signal["at"], "reason": signal["reason"], "generation": signal["generation"],
+        "git_rev": TaskStore(root, origin="").read_head_fast(),
+        "details": {"action": signal["action"], "runbook": signal["runbook"]},
+    }
+    line = json.dumps(event, separators=(",", ":")).encode() + b"\n"
+    # Lock a stable inode across replacement, including overlapping generations.
+    lock = os.open(path.with_suffix(".lock"), os.O_CREAT | os.O_WRONLY, 0o600)
+    with os.fdopen(lock, "wb") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a+b") as stream:
+            os.fchmod(fd, 0o600)
+            stream.seek(0)
+            tail = deque(stream, maxlen=EVENT_LIMIT)
+            if tail and not tail[-1].endswith(b"\n"):
+                # Isolate a torn final record so it cannot consume the next event.
+                stream.write(b"\n")
+                tail[-1] += b"\n"
+            stream.write(line)
+            stream.flush()
+            os.fsync(fd)
+        if len(tail) == EVENT_LIMIT:
+            tail.append(line)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                try:
+                    tmp.writelines(tail)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(tmp.name, path)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+
+
+def read_events(path: Path, *, after_at: str | None = None, generation: str | None = None) -> list[dict]:
+    """Read retained alarms in append order, with an exclusive ISO timestamp cutoff."""
+    cutoff = datetime.fromisoformat(after_at) if after_at else None
+    result = []
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return []
+    with stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+                if generation is not None and event["generation"] != generation:
+                    continue
+                if cutoff is not None and datetime.fromisoformat(event["at"]) <= cutoff:
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            if isinstance(event, dict):
+                result.append(event)
+    return result
+
+
 def service_canary(path, generation, *, under_pytest):
     # Match the readiness publisher. Service children can inherit these keys.
     if (under_pytest or not os.environ.get("NOTIFY_SOCKET")
@@ -219,6 +284,11 @@ class RestartCanary:
             await asyncio.wait_for(asyncio.to_thread(_publish, path, signal), 1)
         except Exception:
             logger.error("restart_canary signal write failed reason=%s", reason)
+        try:
+            events = self.path.with_name("restart-canary-events.jsonl")
+            await asyncio.wait_for(asyncio.to_thread(_append_event, events, signal), 1)
+        except Exception:
+            logger.error("restart_canary event append failed reason=%s", reason)
 
     async def arm(self):
         # Before auto_resume_all or any deferred wakes can produce new rows.
