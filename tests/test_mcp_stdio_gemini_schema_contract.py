@@ -108,7 +108,7 @@ def test_pre_hotfix_effort_is_detected(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_role_views_and_deferred_schemas(catalogs, monkeypatch):
+async def test_real_role_views_and_deferred_schemas(catalogs, monkeypatch, tmp_path):
     server, _ = catalogs
     views = {}
     deferred = set()
@@ -127,9 +127,11 @@ async def test_real_role_views_and_deferred_schemas(catalogs, monkeypatch):
 
     monkeypatch.setattr(server.mcp, "list_tools", observe)
     monkeypatch.setattr(server.mcp, "orchestra_tool_describe", describe)
+    monkeypatch.delenv("ORCHESTRA_SKILLCACHE_CONFIG", raising=False)
     await contract._check_catalogs()
     registered = {t.name for t in server.mcp._tool_manager.list_tools()}
-    assert views["root", "full", "0"] | views["root", "full", "1"] == registered
+    assert "capsule_run" not in views["root", "full", "0"]
+    assert views["root", "full", "0"] | views["root", "full", "1"] == registered - {"capsule_run"}
     assert views["root", "full", "0"] - views["root", "full", "1"] <= deferred
     assert "restart_orchestra" in deferred
     assert "restart_orchestra" not in views["orchestrator", "full", "0"]
@@ -140,6 +142,14 @@ async def test_real_role_views_and_deferred_schemas(catalogs, monkeypatch):
             assert "spawn_worker" not in views[role, "full", compact]
         assert views["worker", "read-only", compact] <= server.READ_ONLY_MCP_TOOLS
         assert views["reducer", "reducer", compact] == server.REDUCER_MCP_TOOLS
+
+    views.clear()
+    deferred.clear()
+    monkeypatch.setenv("ORCHESTRA_SKILLCACHE_CONFIG", str(tmp_path / "skillcache.json"))
+    await contract._check_catalogs()
+    assert "capsule_run" in views["root", "full", "0"]
+    assert views["root", "full", "0"] | views["root", "full", "1"] == registered
+    assert views["root", "full", "0"] - views["root", "full", "1"] <= deferred
 
 
 @pytest.mark.parametrize("source", ["compact", "restricted", "deferred", "registry", "image"])
