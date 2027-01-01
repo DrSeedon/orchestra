@@ -25,11 +25,11 @@ from app.session_state import (
 )
 from app.events import InjectedMessage, MessageProvenance
 from app.kb_index import kb_index_block
-from app import private_folder, temp_rules, worker_templates
+from app import private_folder, temp_rules
 from app.prompting import (
     is_orchestrator_role, safe_format_prompt,
     prompt_template_hash, inject_skills_to_worktree,
-    refresh_worker_memory, strip_worker_memory,
+    refresh_worker_memory, strip_worker_memory, strip_index_block,
 )
 
 # Matches "task-42/worker-name" or "PAR-42/worker-name" — extracts task number from branch
@@ -793,7 +793,7 @@ class SessionManager:
     ) -> tuple[str, str | None]:
         """Build a prompt with only the ownership block for the new task."""
         old_prompt = session._current_prompt or session.system_prompt or ""
-        prompt_without_memory = worker_templates.strip_index_block(
+        prompt_without_memory = strip_index_block(
             temp_rules.strip_block(strip_worker_memory(old_prompt))
         )
         new_ownership = self._ownership_prompt(owned_dirs)
@@ -801,7 +801,7 @@ class SessionManager:
         if session.prompt_overlay is None:
             new_overlay = None
         else:
-            new_overlay = self._without_ownership_prompt(session.prompt_overlay) + new_ownership
+            new_overlay = self._without_ownership_prompt(strip_index_block(session.prompt_overlay)) + new_ownership
         # Scope is the parent's routing namespace, which may own a different Git
         # repository. Existing workers without a recorded worktree still have their
         # own checkout in cwd; do not load/refuse memory from the parent's project.
@@ -809,13 +809,6 @@ class SessionManager:
             prompt, session.name, session.role, session.scope,
             session.worktree_path or session.cwd,
             allow_absent_project=True,
-        )
-        prompt = worker_templates.with_index_block(
-            prompt,
-            scope=session.scope,
-            pipeline=session.pipeline or DEFAULT_PIPELINE,
-            role=session.role,
-            is_orchestrator=session.is_orchestrator,
         )
         return prompt, new_overlay
 
@@ -2819,7 +2812,7 @@ class SessionManager:
                 scope=scope, branch=branch,
             )
         if stored_overlay is None:
-            old_without_memory = worker_templates.strip_index_block(
+            old_without_memory = strip_index_block(
                 temp_rules.strip_block(strip_worker_memory(old_prompt))
             )
             if not old_without_memory:
@@ -2848,7 +2841,7 @@ class SessionManager:
                 prompt_without_memory = old_without_memory
         else:
             prompt_overlay = safe_format_prompt(
-                strip_worker_memory(stored_overlay), worker_name=name,
+                strip_index_block(strip_worker_memory(stored_overlay)), worker_name=name,
                 orchestrator_name=parent_name or "orchestrator", scope=scope, branch=branch,
             )
             prompt_without_memory = current_base + prompt_overlay
@@ -2861,14 +2854,6 @@ class SessionManager:
             allow_absent_project=True,
             allow_missing_layout=allow_missing_layout,
             _resume_cwd=_resume_cwd,
-        )
-        refreshed = worker_templates.with_index_block(
-            refreshed,
-            scope=scope,
-            pipeline=pipeline,
-            role=role,
-            is_orchestrator=is_orch,
-            allow_overlay_context=allow_overlay_context,
         )
         # Last on purpose: the volatile block must not invalidate the cached stable prefix.
         return temp_rules.with_block(

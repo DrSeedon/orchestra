@@ -17,8 +17,6 @@
 
 ### Worker assignment, WIP gate & archival
 - **Lifecycle tag & briefs**: prefix worker `description` with `lifecycle=one-shot` or `lifecycle=persistent` (unmarked legacy sessions default to persistent) and keep strictly one active task per worker. Specify target outcome, acceptance checks, artifact paths, data schemas and hard exclusions—leave technical method to the worker.
-- **Worker templates**: when `<worker-templates-index>` lists a matching recipe, pass `template="<id>"` (or `"<id>@<sha8>"` to pin) to `spawn_worker` and supply only the required `key: value` inputs in `task` (`model` and `task` stay required; explicit caller args override template defaults).
-- **Template evolution**: when owner feedback uncovers a reusable rule or missed step for a recurring job, update the template `.md` file in-place in the same turn before spawning the next worker (project recipes live under `.orchestra/worker-templates/`, private recipes under `$ORCHESTRA_OVERLAY_DIR`).
 - **Non-merge results** — Before teardown, the parent orchestrator reviews the evidence and calls
   `complete_task(task_id=..., outcome="reported", evidence_id=..., request_key=...)`.
   Use the active `task_run_id` from `task_get` or a preserved workflow candidate ID.

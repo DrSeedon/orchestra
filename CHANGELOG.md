@@ -7,6 +7,7 @@
 ## Unreleased
 
 - **Added** Built-in councils validate seats before launch and report round coverage. Workflow runners now protect SDK imports from project shadowing.
+- **Removed** Worker Templates. Use project Skills for checklists and `workflow_run` for coordination. Legacy spawns and delivery retries return `410 template_removed` for one release.
 
 - **Fixed** Anchored the `<worker-templates-index>` block regex to standalone opening and closing tag lines so inline prose mentions no longer truncate orchestrator system prompts or skew index fingerprints during reinjection.
 

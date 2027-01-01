@@ -86,10 +86,8 @@ def workers(run_id):
 def intent(req):
     from app.routes.tm import GoalFields
 
-    # Keep the exact pre-goal / pre-template JSON for retries against an existing roster.
-    excluded = set(GoalFields.model_fields.keys() - req.goal_fields().keys())
-    if not (getattr(req, "template", "") or "").strip():
-        excluded.add("template")
+    # Preserve the JSON used for existing roster entries.
+    excluded = GoalFields.model_fields.keys() - req.goal_fields().keys()
     return hashlib.sha256(req.model_dump_json(exclude=excluded).encode()).hexdigest()
 
 

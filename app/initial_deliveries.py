@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -18,6 +19,28 @@ from app.quota_queue import quota_wait_action, released_error, wait_error
 SCHEMA_VERSION = 2
 _runner_tasks: dict[str, asyncio.Task[None]] = {}
 logger = logging.getLogger("orchestra.initial_deliveries")
+
+
+# One-release tombstone. Historical deliveries stored the rendered header in
+# the message and the original reference in the session's spawn intent.
+_RENDERED_TEMPLATE = re.compile(
+    r"^\[Template: [a-z0-9][a-z0-9_-]{0,47}@[a-f0-9]{8} "
+    r"\((?:project|overlay-global|overlay-project)\)\](?:\r?\n|$)"
+)
+TEMPLATE_REMOVED = {
+    "code": "template_removed",
+    "message": "Worker Templates were removed. Use project Skills or workflow_run.",
+    "retryable": False,
+    "outcome_unknown": False,
+}
+
+
+def references_template(message: str) -> bool:
+    return bool(_RENDERED_TEMPLATE.match(message))
+
+
+def removed_response() -> dict:
+    return {"ok": False, "code": TEMPLATE_REMOVED["code"], "error": TEMPLATE_REMOVED}
 
 
 def _now() -> str:
@@ -43,6 +66,8 @@ def _next_action(row: sqlite3.Row | dict) -> dict | None:
     if state == "WAITING_QUOTA":
         return quota_wait_action(row)
     if state == "FAILED_BEFORE_SUBMIT":
+        if _removed_delivery(row["session_id"], delivery_id, row["message"]):
+            return dict(TEMPLATE_REMOVED, tool=None, arguments={})
         failure = json.loads(row["error_json"] or "{}")
         if failure.get("retryable") is False:
             return dict(failure, tool=None, arguments={})
@@ -161,42 +186,43 @@ def record_spawn_intent(
     session_id: str,
     delivery_id: str,
     task: str,
-    *,
-    template_id: str = "",
-    template_sha8: str = "",
 ) -> None:
     """Remember who created this worker and for which task, to vet a retried spawn."""
     payload: dict[str, str] = {"delivery_id": delivery_id, "task_sha": _task_sha(task)}
-    if template_id:
-        payload["template_id"] = template_id
-        payload["template_sha8"] = template_sha8
     db.kv_set(
         f"spawn_intent:{session_id}",
         json.dumps(payload),
     )
 
 
-def get_spawn_intent(session_id: str) -> dict:
+def get_spawn_intent(session_id: str, connection: sqlite3.Connection | None = None) -> dict:
     """Return the persisted spawn intent dict for ``session_id``, or ``{}``."""
+    key = f"spawn_intent:{session_id}"
+    if connection is None:
+        raw = db.kv_get(key)
+    else:
+        row = connection.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        raw = row["value"] if row else ""
     try:
-        data = json.loads(db.kv_get(f"spawn_intent:{session_id}") or "{}")
+        data = json.loads(raw or "{}")
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
 
 
+def _removed_delivery(session_id: str, delivery_id: str, message: str,
+                      connection: sqlite3.Connection | None = None) -> bool:
+    if references_template(message):
+        return True
+    intent = get_spawn_intent(session_id, connection)
+    return intent.get("delivery_id") == delivery_id and bool(intent.get("template_id"))
+
+
 def spawn_resume_verdict(
     session_id: str, delivery_id: str, task: str, scope: str,
     *, status: str, total_turns: int,
-    template_id: str = "", template_sha8: str = "",
 ) -> dict | None:
-    """None = the retry may continue to delivery; otherwise the refusal envelope.
-
-    Only the spawn that created the worker (same delivery_id, same task, and matching
-    template id/digest when templated) may adopt it, and only while nothing was ever
-    delivered and no turn ran, so a retry can neither hijack another caller's worker
-    nor silently execute a drifted template.
-    """
+    """Only the original delivery and task may adopt a fresh worker."""
     intent = get_spawn_intent(session_id)
     if intent.get("delivery_id") != delivery_id:
         return {
@@ -205,6 +231,8 @@ def spawn_resume_verdict(
                        "worker name for a separate spawn, or retry with the original "
                        "delivery_id",
         }
+    if intent.get("template_id") or references_template(task):
+        return TEMPLATE_REMOVED
     if intent.get("task_sha") != _task_sha(task):
         return {
             "code": "SPAWN_TASK_MISMATCH",
@@ -212,27 +240,6 @@ def spawn_resume_verdict(
                        "the original exact task text, or use a new worker name and "
                        "delivery_id for a different task",
         }
-    expected_tpl_id = str(intent.get("template_id") or "")
-    expected_tpl_sha8 = str(intent.get("template_sha8") or "")
-    if expected_tpl_id or template_id:
-        if expected_tpl_id != template_id:
-            return {
-                "code": "TEMPLATE_CHANGED",
-                "message": (
-                    f"this delivery_id was created with template "
-                    f"'{expected_tpl_id or 'none'}', not '{template_id or 'none'}'; "
-                    "use a new worker name and delivery_id"
-                ),
-            }
-        if expected_tpl_sha8 != template_sha8:
-            return {
-                "code": "TEMPLATE_CHANGED",
-                "message": (
-                    f"template '{template_id}' changed since spawn creation "
-                    f"(was @{expected_tpl_sha8}, now @{template_sha8}); "
-                    "review the updated recipe and use a new worker name and delivery_id"
-                ),
-            }
     if get_initial_delivery(delivery_id, scope) is not None:
         return None
     if total_turns > 0 or status != "idle":
@@ -271,11 +278,25 @@ async def accept_initial_delivery(
     message: str,
     provenance: MessageProvenance,
     quota_wait=None,
+    preflight=None,
 ) -> tuple[dict, int]:
     """Atomically accept an idempotent delivery, then wake its runner once."""
     from app import initial_delivery_events
 
     delivery_id = _validate_delivery_id(delivery_id)
+    # A retry may supply the raw task even though the immutable delivery stored
+    # a rendered message. Reject it before new-turn admission or a model switch.
+    with db._conn() as lookup:
+        if _removed_delivery(session_id, delivery_id, message, lookup):
+            return removed_response(), 410
+        saved = lookup.execute(
+            "SELECT message FROM initial_deliveries WHERE delivery_id=? AND session_id=? AND scope=?",
+            (delivery_id, session_id, scope),
+        ).fetchone()
+    if saved and references_template(saved["message"]):
+        return removed_response(), 410
+    if preflight is not None:
+        quota_wait = await preflight(session_id)
     initial_delivery_events.ensure_schema()
     payload_hash = _payload_hash(
         session_id=session_id,
@@ -469,6 +490,17 @@ def prepare_initial_delivery(delivery_id: str) -> dict:
         ).fetchone()
         if row is None:
             raise KeyError(f"initial delivery not found: {delivery_id}")
+        # A queued task restored after an upgrade must not bypass the HTTP tombstone.
+        if row["state"] in {"QUEUED", "PREPARING"} and _removed_delivery(
+            row["session_id"], delivery_id, row["message"], connection,
+        ):
+            row = connection.execute(
+                """UPDATE initial_deliveries
+                   SET state='FAILED_BEFORE_SUBMIT', error_json=?, updated_at=?
+                   WHERE delivery_id=? RETURNING *""",
+                (json.dumps(TEMPLATE_REMOVED), _now(), delivery_id),
+            ).fetchone()
+            return _resource(row)
         if row["state"] == "QUEUED":
 
             cursor = connection.execute(

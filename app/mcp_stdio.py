@@ -34,6 +34,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, Resource, TextContent
 from pydantic import AnyUrl
+from pydantic.json_schema import SkipJsonSchema
 
 # Единственный владелец правила «ошибка обязана назвать себя». Модуль на голой
 # stdlib — этот процесс запускается как СКРИПТ (runtime_env: python mcp_stdio.py)
@@ -139,7 +140,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "spawn_worker": (
         "Spawn worktree worker with repo_path, task_id OR auto_task_title and owned_dirs array. "
         "Omit role for worker. Put specialties in task. Omit effort for pipeline defaults (or pass high when default is high). "
-        "Optional template=id[@sha8]. Omit delivery_id or use a UUID. Reuse it on retry. mcp_servers is JSON object text. "
+        "Omit delivery_id or use a UUID. Reuse it on retry. mcp_servers is JSON object text. "
         "Hub Opus and Sonnet require a designated studio and Direct Relay, and respect deny_hub. "
         "Hub Opus 5.6 (hubopus, hubopus5.6) accepts explicit xhigh/max. hubneon accepts xhigh, "
         "hubastra max or persistent with bound acceptance_command or auto_task_acceptance_command."
@@ -1107,7 +1108,11 @@ def _response_error(
         retryable = server_error["retryable"]
     elif not server_error and isinstance(body.get("retryable"), bool):
         retryable = body["retryable"]
-    if outcome_unknown:
+    if response.status_code == 410:
+        # Gone is terminal even when a stale upstream supplies retry hints.
+        retry_after = None
+        retryable = outcome_unknown = False
+    elif outcome_unknown:
         retryable = False
 
     details: dict[str, Any] = {"method": method, "path": path}
@@ -1637,7 +1642,10 @@ def _delivery_receipt_text(
     # Сверка после сбоя транспорта возвращает запись в ЛЮБОМ состоянии, включая
     # терминальный отказ до отправки. «Task accepted» на нём — молчаливая потеря:
     # воркер создан и стоит без задания, а спавнящий читает приёмку и уходит.
-    if state == "FAILED_BEFORE_SUBMIT":
+    action = delivery.get("next_action") if isinstance(delivery.get("next_action"), dict) else {}
+    if state == "FAILED_BEFORE_SUBMIT" and action.get("retryable") is False:
+        headline = f"Task was NOT delivered. {action.get('code')}: {action.get('message')}"
+    elif state == "FAILED_BEFORE_SUBMIT":
         error = delivery.get("error") or {}
         headline = (
             "Task was NOT delivered — the worker has no task yet. Resend the SAME task "
@@ -1645,7 +1653,6 @@ def _delivery_receipt_text(
             f" {error.get('code', 'DELIVERY_NOT_SUBMITTED')}: {error.get('message', '')}"
         )
     elif state == "WAITING_QUOTA":
-        action = delivery.get("next_action") if isinstance(delivery.get("next_action"), dict) else {}
         error = delivery.get("error") if isinstance(delivery.get("error"), dict) else {}
         details = error.get("details") if isinstance(error.get("details"), dict) else {}
         reason = str(details.get("reason") or "quota gate is closed")
@@ -1888,7 +1895,7 @@ async def _resume_cut_off_spawn(
             json=payload,
         )
     except ApiToolError as verdict:
-        if verdict.code == "TEMPLATE_CHANGED":
+        if verdict.status == 410:
             raise verdict from cause
         if verdict.code == "SPAWN_DELIVERY_ID_MISMATCH" and cause.code == "WORKER_NAME_IN_USE":
             raise cause from verdict
@@ -1995,13 +2002,11 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        persistent_deadline_seconds: int | None = None,
                        accept_criterion: str = "", accept_command: str = "",
                        accept_env: str = "",
-                       template: str = "") -> str:
+                       template: SkipJsonSchema[str] = "") -> str:
     """Spawn an isolated git worktree worker. Follow model-routing, with no paid fallback.
     Bind an existing task_id OR create auto_task_title (priority 0-3, orchestrator-only
     auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
     as exact names and mcp_servers as JSON-encoded text containing a JSON object.
-    Pass optional template="id" or "id@sha8" to prepend a validated worker recipe to
-    the initial task (task provides key: value inputs, caller args override template defaults).
     Empty base_branch uses pipeline policy.
     Retry ambiguous calls with the same delivery_id and inputs. Quota gates precede allocation.
     Omit effort to follow the pipeline default (or pass "high" only when the model's pipeline default is high).
@@ -2157,12 +2162,7 @@ async def spawn_worker(name: str, task: str, repo_path: str,
     )
     # Предупреждение уходит и САМОМУ воркеру, а не только вызывающему: сегодня в
     # чужой репозиторий закоммитил именно ребёнок, который своего расхождения не знал.
-    rendered_initial = (
-        result.get("rendered_initial_message")
-        if isinstance(result, dict) and isinstance(result.get("rendered_initial_message"), str)
-        else ""
-    )
-    worker_task = rendered_initial or task
+    worker_task = task
     note_for_worker = _cross_repo_note(scope, mapping_data)
     if note_for_worker:
         worker_task = f"{worker_task}\n\n{note_for_worker}"
@@ -2175,13 +2175,6 @@ async def spawn_worker(name: str, task: str, repo_path: str,
             name, mapping_data, exc, task=worker_task, delivery_id=delivery_id,
         ) from exc
     out = _delivery_receipt_text(name, model, mapping_data, delivery)
-    if isinstance(result, dict) and isinstance(result.get("template"), dict):
-        tpl_meta = result["template"]
-        tpl_id = tpl_meta.get("id")
-        tpl_sha8 = tpl_meta.get("sha8")
-        tpl_tier = tpl_meta.get("tier")
-        if tpl_id and tpl_sha8:
-            out += f"\nTemplate: {tpl_id}@{tpl_sha8} ({tpl_tier or 'project'})"
     recommendation = result.get("route_recommendation", {})
     if recommendation.get("recommended_model") not in {None, model, recommendation.get("current_model")}:
         out += (f"\nAdvisory route for future simple subtasks: {recommendation['recommended_model']}. "

@@ -12,14 +12,12 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app import (
     db,
     initial_deliveries,
     message_deliveries,
-    worker_templates,
     workflow_candidates,
     workflow_runs as runs,
 )
@@ -305,9 +303,6 @@ async def authorize(request):
     if method == "GET" and (match := re.fullmatch(r"/api/message-deliveries/([\da-f-]+)", path)):
         request.state.workflow_receipt = receipt(run, match[1])
         return
-    if method == "GET" and re.fullmatch(r"/api/worker-templates/([^/]+)", path):
-        parent_role(parent)
-        return
     if method == "POST":
         body = await request.json()
         runs.active(run_id)
@@ -348,15 +343,6 @@ async def authorize(request):
     raise PermissionError("forbidden workflow operation")
 
 
-def _workflow_template_accept_criterion_response(template_id: str) -> JSONResponse:
-    code = "workflow_template_accept_criterion_forbidden"
-    msg = (
-        f"workflow children cannot use template '{template_id}' because it declares "
-        "accept_criterion (workflow children do not support task goal/acceptance fields)"
-    )
-    return JSONResponse({"error": {"code": code, "message": msg}, "code": code}, status_code=403)
-
-
 async def spawn(req, request, create):
     run = request.state.workflow_run
     async with runs.lock(run["run_id"]):
@@ -374,68 +360,6 @@ async def spawn(req, request, create):
                     or not req.initial_delivery_id or not req.initial_task_title or not req.use_worktree
                     or "model" not in req.model_fields_set):
                 raise PermissionError("workflow child not permitted")
-
-            template_ref = (req.template or "").strip()
-            if template_ref:
-                try:
-                    tpl, _ = await asyncio.to_thread(
-                        worker_templates.resolve_template_for_request,
-                        request,
-                        template_ref,
-                        raw_scope=run["scope"],
-                        target_role=req.role,
-                        target_is_orchestrator=False,
-                        pipeline=parent_pipeline,
-                    )
-                except worker_templates.WorkerTemplateError as exc:
-                    return JSONResponse(
-                        {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
-                        status_code=exc.status_code,
-                    )
-                if tpl.accept_criterion.strip():
-                    return _workflow_template_accept_criterion_response(tpl.id)
-            else:
-                rendered_hdr = worker_templates.parse_rendered_template_header(req.initial_task_title)
-                if rendered_hdr is not None:
-                    hdr_tid, hdr_sha8, _hdr_tier = rendered_hdr
-                    tpl = None
-                    try:
-                        tpl, _ = await asyncio.to_thread(
-                            worker_templates.resolve_template_for_request,
-                            request,
-                            f"{hdr_tid}@{hdr_sha8}",
-                            raw_scope=run["scope"],
-                            target_role=req.role,
-                            target_is_orchestrator=False,
-                            pipeline=parent_pipeline,
-                        )
-                    except worker_templates.TemplateChangedError:
-                        try:
-                            tpl, _ = await asyncio.to_thread(
-                                worker_templates.resolve_template_for_request,
-                                request,
-                                hdr_tid,
-                                raw_scope=run["scope"],
-                                target_role=req.role,
-                                target_is_orchestrator=False,
-                                pipeline=parent_pipeline,
-                            )
-                        except worker_templates.TemplateAccessDeniedError as exc:
-                            return JSONResponse(
-                                {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
-                                status_code=exc.status_code,
-                            )
-                        except worker_templates.WorkerTemplateError:
-                            tpl = None
-                    except worker_templates.TemplateAccessDeniedError as exc:
-                        return JSONResponse(
-                            {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
-                            status_code=exc.status_code,
-                        )
-                    except worker_templates.WorkerTemplateError:
-                        tpl = None
-                    if tpl is not None and tpl.accept_criterion.strip():
-                        return _workflow_template_accept_criterion_response(tpl.id)
 
             if req.goal_fields():
                 raise PermissionError("workflow child not permitted")

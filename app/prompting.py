@@ -31,6 +31,16 @@ _IDENTITY_PLACEHOLDERS = re.compile(r"\{(worker_name|orchestrator_name|scope|bra
 _WORKER_MEMORY_BLOCK = re.compile(r"\n*<worker-memory>.*?</worker-memory>", re.DOTALL)
 WORKER_MEMORY_L1_BUDGET_CHARS = 4000
 
+# Saved prompts can also mention these tags in ordinary prose.
+_INDEX_BLOCK_RE = re.compile(
+    r"\n*(^<worker-templates-index>\n.*?\n</worker-templates-index>(?=\n|$))",
+    re.DOTALL | re.MULTILINE,
+)
+
+
+def strip_index_block(prompt: str) -> str:
+    return _INDEX_BLOCK_RE.sub("", prompt or "")
+
 
 @lru_cache(maxsize=32)
 def _worker_memory_overview(path: str, source: str, fingerprint: str, budget: int) -> str:

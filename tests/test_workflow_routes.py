@@ -96,6 +96,7 @@ async def test_launch_binding_paths_and_actual_runner_environment(site, tmp_path
     assert str(site.folder / "results.json") == result["results_path"]
     assert (site.folder / "script.py").read_text() == source.read_text()
     request = json.loads((site.folder / "request.json").read_text())
+    assert request["script_path"] == "test.py"
     assert request["args"] == {"case": 1} and request["timeout_s"] == 3600 and request["max_workers"] == 8
     job = db.bg_get_job(site.job_id)
     config = json.loads(job["config"])
@@ -218,6 +219,19 @@ async def test_sleeping_acp_parent_allows_only_registered_children_and_keyed_rec
     db.archive_session(session_id)
     db.publish_ready_session(AgentSession(id="other", name="replacement", scope=site.scope, cwd=site.scope)._to_db_dict())
     response = await site.client.get("/api/sessions/replacement", params={"scope": site.scope}, headers=site.grant)
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_inline_workflow_rejects_retired_recipes_before_allocating(site, monkeypatch):
+    await site.launch()
+    assert json.loads((site.folder / "request.json").read_text())["script_path"] == ""
+    monkeypatch.setattr(manager, "create_session", site.fake_create)
+    for fields in ({"template": "review"}, {"initial_task_title": "[Template: review@abcdef12 (project)]\nTask"}):
+        response = await site.client.post("/api/sessions", headers=site.grant, json=child(site, **fields))
+        assert response.status_code == 410 and response.json()["code"] == "template_removed"
+    assert not site.created
+    response = await site.client.get("/api/worker-templates/review", headers=site.grant, params={"scope": site.scope})
     assert response.status_code == 403
 
 
