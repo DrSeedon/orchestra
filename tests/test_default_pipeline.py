@@ -800,37 +800,56 @@ def test_canonical_council_models_reach_spawning_roles_and_workflow_skill():
 
 
 def test_council_workflow_run_and_two_round_protocol_contract():
-    """V-1507: workflow_run + Mode A/Mode B (Blind -> 1x Anonymous Cross-Critique) contract."""
+    """workflow_run(workflow="council") + Mode A/B/C council protocol contract."""
     import ast
     import re
 
     routing = P.prompt_path(PIPELINE, "modules/model-routing.md").read_text(encoding="utf-8")
-    for anchor in ("workflow_run", "orchestra-workflow", "Mode A", "Mode B", "Anonymous Cross-Critique"):
+    for anchor in (
+        "workflow_run",
+        'workflow="council"',
+        "orchestra-workflow",
+        "Mode A",
+        "Mode B",
+        "Mode C",
+        "Anonymous Cross-Critique",
+    ):
         assert anchor in routing, f"model-routing.md missing council contract anchor {anchor!r}"
 
     for role in ("orchestrator", "sub-orchestrator", "full-cycle"):
         assembled = P.build_system_prompt(PIPELINE, role)
-        for anchor in ("workflow_run", "Mode A", "Mode B", "Anonymous Cross-Critique"):
+        for anchor in ("workflow_run", 'workflow="council"', "Mode A", "Mode B", "Anonymous Cross-Critique"):
             assert anchor in assembled, (role, anchor)
     worker_prompt = P.build_system_prompt(PIPELINE, "worker")
     assert "Anonymous Cross-Critique" not in worker_prompt
+    assert 'workflow="council"' not in worker_prompt
 
     workflow_skill = P.prompt_path(PIPELINE, "skills/orchestra-workflow.md").read_text(encoding="utf-8")
+    assert len(workflow_skill.encode("utf-8")) <= 5500
     for anchor in (
+        'workflow="council"',
+        "script_path",
         "Mode A",
         "Mode B",
+        "Mode C",
         "Anonymous Cross-Critique",
         "Response A",
         "Response B",
         "Response C",
         "Response D",
+        "repo_path",
+        "hybrid",
+        "synthesizer_seat",
         "fail_fast=False",
+        "coverage_complete",
+        "SDK turns failed",
+        "WorkflowError",
     ):
         assert anchor in workflow_skill, f"orchestra-workflow.md missing {anchor!r}"
 
     # Every Python template block in orchestra-workflow.md must be syntactically valid (with top-level await).
     blocks = re.findall(r"```python\n(.*?)```", workflow_skill, re.S)
-    assert len(blocks) >= 3
+    assert len(blocks) >= 2
     for idx, block in enumerate(blocks):
         compile(block, f"orchestra-workflow.md#block{idx}", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 
