@@ -698,8 +698,108 @@ def test_overlay_prompt_block_is_bounded(monkeypatch, tmp_path):
     block = build_overlay_prompt_block("/srv/project-a", role="worker", is_orchestrator=False)
     assert block.startswith("<overlay-context>\n")
     assert block.endswith("\n</overlay-context>")
-    assert len(block) <= overlay.MAX_OVERLAY_PROMPT_CHARS + 128
+    assert len(block) <= overlay.MAX_OVERLAY_PROMPT_CHARS
     assert "truncated" in block
+
+
+@pytest.mark.parametrize("remaining_before_next", [0, 1, 52, 53])
+def test_overlay_prompt_block_truncation_exact_boundaries(monkeypatch, remaining_before_next):
+    from app.prompting import build_overlay_prompt_block
+
+    cap = overlay.MAX_OVERLAY_PROMPT_CHARS
+    open_tag = "<overlay-context>\n"
+    close_tag = "\n</overlay-context>"
+    notice = "\n[... overlay context truncated to prompt budget ...]"
+    budget = cap - len(open_tag) - len(close_tag)
+
+    heading = "Global rules"
+    section_prefix = f"## {heading}\n\n"
+    first_header = "### 00-first.md\n"
+    first_text_len = budget - remaining_before_next - len(section_prefix) - len(first_header)
+    assert first_text_len > 0
+
+    sections = [
+        (
+            heading,
+            (
+                overlay.OverlaySnippet("00-first.md", Path("/synthetic/00-first.md"), "a" * first_text_len),
+                overlay.OverlaySnippet("01-second.md", Path("/synthetic/01-second.md"), "b" * 200),
+            ),
+        )
+    ]
+    monkeypatch.setattr(overlay, "overlay_prompt_snippets", lambda *args, **kwargs: sections)
+
+    block = build_overlay_prompt_block("/srv/project-a", role="worker", is_orchestrator=False)
+    assert block.startswith(open_tag)
+    assert block.endswith(close_tag)
+    assert notice in block
+    assert len(block) <= cap
+
+
+def test_overlay_prompt_block_multibyte_and_project_section_boundary(monkeypatch):
+    from app.prompting import build_overlay_prompt_block
+
+    cap = overlay.MAX_OVERLAY_PROMPT_CHARS
+    open_tag = "<overlay-context>\n"
+    close_tag = "\n</overlay-context>"
+    notice = "\n[... overlay context truncated to prompt budget ...]"
+    budget = cap - len(open_tag) - len(close_tag)
+
+    global_heading = "Global rules"
+    project_heading = "Project project-a rules"
+    first_prefix = f"## {global_heading}\n\n### 00-cyr.md\n"
+    # Leave 10 chars before budget so the subsequent project section header pushes over budget
+    # with remaining <= len(notice) + 32 and budget - used < len(notice).
+    cyr_len = budget - 10 - len(first_prefix)
+    assert cyr_len > 0
+
+    sections = [
+        (
+            global_heading,
+            (overlay.OverlaySnippet("00-cyr.md", Path("/synthetic/00-cyr.md"), "Ж" * cyr_len),),
+        ),
+        (
+            project_heading,
+            (overlay.OverlaySnippet("00-proj.md", Path("/synthetic/00-proj.md"), "П" * 200),),
+        ),
+    ]
+    monkeypatch.setattr(overlay, "overlay_prompt_snippets", lambda *args, **kwargs: sections)
+
+    block = build_overlay_prompt_block("/srv/project-a", role="worker", is_orchestrator=False)
+    assert block.startswith(open_tag)
+    assert block.endswith(close_tag)
+    assert block.encode("utf-8").decode("utf-8") == block
+    assert notice in block
+    assert f"## {project_heading}" not in block
+    assert len(block) <= cap
+
+
+@pytest.mark.parametrize("cap", [0, 10, 36, 37, 38, 60, 89, 90, 150])
+def test_overlay_prompt_block_small_cap_never_overflows(monkeypatch, cap):
+    from app.prompting import build_overlay_prompt_block
+
+    open_tag = "<overlay-context>\n"
+    close_tag = "\n</overlay-context>"
+    notice = "\n[... overlay context truncated to prompt budget ...]"
+    monkeypatch.setattr(overlay, "MAX_OVERLAY_PROMPT_CHARS", cap)
+
+    sections = [
+        (
+            "Global rules",
+            (overlay.OverlaySnippet("00-rule.md", Path("/synthetic/00-rule.md"), "x" * 200),),
+        )
+    ]
+    monkeypatch.setattr(overlay, "overlay_prompt_snippets", lambda *args, **kwargs: sections)
+
+    block = build_overlay_prompt_block("/srv/project-a", role="worker", is_orchestrator=False)
+    assert len(block) <= cap
+    if cap <= len(open_tag) + len(close_tag):
+        assert block == ""
+    else:
+        assert block.startswith(open_tag)
+        assert block.endswith(close_tag)
+        if cap >= len(open_tag) + len(close_tag) + len(notice):
+            assert notice in block
 
 
 # ── 8. Prompt default rule-writing destination points to private overlay ───

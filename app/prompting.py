@@ -968,7 +968,16 @@ def build_overlay_prompt_block(
                     clipped = entry[: remaining - len(notice)].rstrip() + notice
                     chunks.append(prefix + clipped)
                 elif not truncated:
-                    chunks.append(notice)
+                    if budget <= 0:
+                        chunks.clear()
+                    elif budget < len(notice):
+                        chunks[:] = [notice[:budget]]
+                    else:
+                        body = "".join(chunks)
+                        max_body = budget - len(notice)
+                        if len(body) > max_body:
+                            body = body[:max_body].rstrip()
+                        chunks[:] = [body + notice] if body else [notice]
                 truncated = True
                 break
             chunks.append(prefix + entry)

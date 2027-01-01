@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** `build_overlay_prompt_block()` now reserves the truncation notice inside the character budget so truncated overlay context blocks never exceed `MAX_OVERLAY_PROMPT_CHARS`, including at exact boundaries, across section headers, and for small caps.
+
 - **Fixed** MCP rejects ambiguous revision and destructive flag inputs before parsing, suggests available tool names, and explains completion errors without exposing submitted values. Invalid workflow scripts fail before a run is created.
 
 - **Changed** Compact MCP tools give clearer argument and retry guidance. Worker spawns accept `effort="high"` when it matches the pipeline default and continue to follow future manifest changes.
