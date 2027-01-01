@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Claude compaction now drafts and audits on a fork so rollback resumes a clean transcript. A rejected audit or final pass stops before acknowledgement.
+
 - **Added** Built-in councils validate seats before launch and report round coverage. Workflow runners now protect SDK imports from project shadowing.
 - **Removed** Worker Templates. Use project Skills for checklists and `workflow_run` for coordination. Legacy spawns and delivery retries return `410 template_removed` for one release.
 - **Changed** Removed SkillCache advertising from default prompts, pipeline skills, KB docs, and `AGENTS.md`, hid `capsule_run` from the MCP catalog when `ORCHESTRA_SKILLCACHE_CONFIG` is unset or blank, and added metadata-only 14-day invocation origin counters across MCP, CLI, HTTP, and hints while preserving existing CLI/HTTP compatibility.

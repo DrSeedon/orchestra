@@ -75,7 +75,7 @@ def scenario(tmp_path, monkeypatch, isolated_hub_env, configured_hub):
             while True:
                 message = await self.inbox.get()
                 ack = message.startswith("[PREVIOUS CONTEXT SUMMARY")
-                sid = self.options.resume or "candidate"
+                sid = "fork" if self.options.fork_session else self.options.resume or "candidate"
                 if ack:
                     yield SystemMessage("init", {"session_id": sid})
                     reading.set()
@@ -228,8 +228,8 @@ async def test_ack_rollback_preserves_prior_segment_and_baseline(scenario, monke
         assert row["last_summary"] == session.last_summary == "Earlier handoff"
         assert json.loads(row["session_id_history"]) == session.session_id_history == [{"session_id": "older"}]
         assert session._last_context == CONTEXT and row["context_tokens"] == 8200
-        assert row["provider_cost_baseline_usd"] == session._last_cost == 1.5
-        assert row["context_cost"] == session._context_cost == 1.5
+        assert row["provider_cost_baseline_usd"] == session._last_cost == 1.0
+        assert row["context_cost"] == session._context_cost == 1.0
         assert [row["content"] for row in db.get_compact_segment(session.id)] == [OLD, REQUEST]
         failure, = [e for e in events if e["action"] == "step_failed" and e["phase"] == "ack"]
         assert failure["error"] == reason

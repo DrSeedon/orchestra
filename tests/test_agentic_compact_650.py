@@ -252,14 +252,15 @@ def test_switch_off_uses_native_draft_without_agentic_passes(tmp_path, monkeypat
     assert session.cost_usd == 0.1
 
 
-def test_limit_warning_during_audit_keeps_final_but_rejection_falls_back(tmp_path, monkeypatch):
+def test_limit_warning_during_audit_keeps_final_but_rejection_aborts(tmp_path, monkeypatch):
     # The weekly-limit warning arrives on every turn above 75%; only a rejection stops the passes.
     _session, result, _backend, _logs, ack = _compact(tmp_path / "warn", monkeypatch, mode="limit_warning")
     assert result["ok"] is True
     assert "FINAL summary" in ack
 
     _session, result, _backend, logs, ack = _compact(tmp_path / "rej", monkeypatch, mode="limit_rejected")
-    assert "draft summary" in ack and "FINAL summary" not in ack
+    assert not result["ok"] and not ack and _backend.disconnected
+    assert result["error"] == "provider limit during compact audit"
     assert any("provider limit during compact audit" in content for _, content in logs)
 
 

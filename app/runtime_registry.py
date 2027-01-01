@@ -80,6 +80,7 @@ class BackendBuildContext:
     owned_dirs_source: Callable[[], object] | None = None   # live owned_dirs for backends that outlive a turn
     hub_context_source: Callable[[], dict] | None = None   # existing role/task/scope identity, re-read per boundary
     claude_profile_surface: str | None = None
+    fork_session: bool = False
 
 
 @dataclass(frozen=True)
@@ -264,6 +265,7 @@ def _claude_factory(context: BackendBuildContext) -> BackendLike:
         cwd=context.cwd,
         system_prompt=context.system_prompt,
         resume_session_id=context.resume_session_id,
+        fork_session=context.fork_session,
         mcp_servers=context.mcp_servers,
         is_orchestrator=context.is_orchestrator,
         scope_mcp_servers=(

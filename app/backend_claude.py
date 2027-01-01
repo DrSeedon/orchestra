@@ -1150,7 +1150,8 @@ class ClaudeBackend:
                  history_import: object | None = None,
                  validation_profile: bool = False,
                  profile_scope: str = "",
-                 profile_surface: str | None = None):
+                 profile_surface: str | None = None,
+                 fork_session: bool = False):
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
         from app.models import HUB_CLAUDE56_MODELS
 
@@ -1185,6 +1186,7 @@ class ClaudeBackend:
         self.cwd = cwd
         self.system_prompt = system_prompt
         self._resume_id = resume_session_id
+        self._fork_session = bool(fork_session)
         self._mcp_servers = mcp_servers or {}
         self._scope_mcp_servers = scope_mcp_servers or {}
         self._is_orchestrator = is_orchestrator
@@ -1782,6 +1784,8 @@ class ClaudeBackend:
                 self._set_appended_system_prompt(options, self.system_prompt)
         else:
             self._set_appended_system_prompt(options, self.system_prompt)
+        if self._fork_session and options.resume:
+            options.fork_session = True
         # MCP merge order: user < scope < instance — more specific wins.
         # Instance (Orchestra's own server) always overrides to prevent hijacking.
         merged_mcp = {
@@ -2024,6 +2028,9 @@ class ClaudeBackend:
         self.resume_failed = False
         self._stderr_tail = ""
         self._refresh_profile_spec()
+        if self._fork_session and not self._resume_transcript_exists():
+            self.resume_failed = True
+            raise RuntimeError("Claude fork requires an existing resume transcript")
         await self._verify_egress()
         try:
             await self._launch_client(verify_history=True)
@@ -2049,6 +2056,9 @@ class ClaudeBackend:
                 and not self._resume_transcript_exists()
             ):
                 stale_id = self._session_id or self._resume_id
+                if self._fork_session:
+                    self.resume_failed = True
+                    raise RuntimeError("Claude fork lost its resume transcript") from e
                 logger.warning(
                     "Claude resume transcript %s is missing; starting fresh transport",
                     str(stale_id)[:8],
@@ -2089,12 +2099,10 @@ class ClaudeBackend:
         resume_id = self._session_id or self._resume_id
         if not resume_id:
             return False
-        if self._config_dir:
-            root = Path(os.path.expanduser(self._config_dir))
-        elif os.environ.get("CLAUDE_CONFIG_DIR"):
-            root = Path(os.path.expanduser(os.environ["CLAUDE_CONFIG_DIR"]))
-        else:
-            root = Path.home() / ".claude"
+        # The constructor pins relay and isolated-profile roots in _config_dir.
+        # A relative legacy override is resolved by the CLI in its working directory.
+        config_dir = self._config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+        root = Path(self.cwd) / os.path.expanduser(config_dir)
         projects = root / "projects"
         if not projects.is_dir():
             return False

@@ -3777,6 +3777,8 @@ class TestCompactPromptContract:
         backend.events = lambda: events()
         backend.active_turn_id = None
         backend.context_usage = AsyncMock(return_value=None)
+        # A second compact resumes the synthetic ID on a separate draft client.
+        monkeypatch.setattr(session, "_make_backend", MagicMock(return_value=backend))
         session._backend = backend
 
         async def ensure_backend(*, force_fresh):
